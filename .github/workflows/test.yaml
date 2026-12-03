@@ -60,11 +60,16 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
-      - name: Install package and current development schemas
+      - name: Install package and pinned development schemas
+        env:
+          CMAKE_BUILD_PARALLEL_LEVEL: "2"
         run: |
           pip install -r requirements-dev.txt -e .
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler libprotobuf-dev
           pip uninstall -y onnx
-          pip install --no-deps onnx-weekly==1.24.0.dev20261130
+          # The November 30 weekly still provides HammingWindow-17, not version 29.
+          pip install --no-deps "git+https://github.com/onnx/onnx.git@c9f94508378c75654df858143beda2464543f763"
           python -c "import onnx; print(onnx.__file__, onnx.__version__, onnx.defs.onnx_opset_version()); assert all(onnx.defs.has(name, 29) for name in ('Log1p', 'Expm1', 'DequantizePacked')); assert onnx.defs.get_schema('HammingWindow', 29).since_version == 29, 'Install ONNX schemas containing HammingWindow-29 before running native window coverage'"
       - name: Check and execute development operators using ONNX reference runtime
         run: >-

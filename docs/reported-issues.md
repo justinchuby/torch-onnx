@@ -7,7 +7,9 @@ PyTorch nightly does not necessarily reproduce here. Links identify the original
 report; this document does not claim that the upstream PyTorch issue is closed.
 
 Directed regressions live in `tests/exporter/test_reported_core_issues.py`,
-`test_reported_neural_issues.py` and `test_reported_optimizer_issues.py`.
+`test_reported_neural_issues.py`, `test_reported_optimizer_issues.py`,
+`test_recent_onnx_issues.py`, and `test_numerical_special_cases.py`.
+Window coverage is in `tests/compatibility/test_hamming_window.py`.
 Tests check ONNX legality and eager execution, with optimization enabled and
 disabled. ONNX ReferenceEvaluator covers BF16 kernels and DOUBLE Atan that the
 local CPU runtime does not implement.
@@ -38,7 +40,7 @@ half-precision tolerance that still detects the original incorrect class count.
 | [206883](https://github.com/pytorch/pytorch/issues/206883), flattened unique-consecutive metadata | Integer rank-1/2/3 fixtures already preserve dtype. Remove an obsolete integer-only guard so the same adjacent-equality algorithm also supports floating values. |
 | [206830](https://github.com/pytorch/pytorch/issues/206830), half output dtype | All eight reported float16 operations already retain eager dtype and execute correctly at opset 18. |
 | [206829](https://github.com/pytorch/pytorch/issues/206829), Boolean extrema | Reduce integer representations, then restore Boolean results. Dimensioned min/max retain correct first-occurrence indices. |
-| [206938](https://github.com/pytorch/pytorch/issues/206938), window factories | Register default/periodic overloads for Hann, Hamming, Blackman, Bartlett and Kaiser, including custom Hamming coefficients and Kaiser beta. Hamming uses PyTorch's 0.54/0.46 defaults. Cover zero/singleton lengths and dynamic native IR lengths. |
+| [206938](https://github.com/pytorch/pytorch/issues/206938), window factories | Default/periodic overloads already cover Hann, Hamming, Blackman, Bartlett and Kaiser. Add native HammingWindow-29 with configurable coefficients and precision-safe fallback for older schemas, double, half, and BF16; preserve PyTorch's 0.54/0.46 defaults. Cover zero/singleton lengths and dynamic native IR lengths. |
 | [206939](https://github.com/pytorch/pytorch/issues/206939), special functions | Native arithmetic lowerings cover all 14 reported ATen/prims functions at opset 18+, including incomplete gamma and Hurwitz zeta with tensor Loop state. Directed tests cover poles, tails, broadcasting and empty inputs. DOUBLE gamma/digamma use reference execution where ORT lacks Erf/Tan kernels; nextafter zero signs are checked against reference because ORT can fold signed zero away. |
 | [206940](https://github.com/pytorch/pytorch/issues/206940), Boolean operations | Boolean sort/argsort cast to INT64 for TopK and restore Boolean values. Stable ordering and non-stable permutations are covered. Boolean pow already promotes correctly; unsupported Boolean operators fail schema validation before writing a model. |
 | [206882](https://github.com/pytorch/pytorch/issues/206882), non-4D SDPA | Native math lowering accepts rank-2 and higher inputs, including 3D self/cross-attention, broadcast masks, dynamic shapes, and GQA on axis -3. Rank-4 inputs retain the fused Attention path at opset 23+. Regressions are in `tests/compatibility/test_sdpa_input_ranks.py`, also run by the PyTorch compatibility matrix. |

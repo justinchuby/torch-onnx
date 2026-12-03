@@ -53,6 +53,14 @@ repacking a `view(dtype)` is not implemented. New stateful attention/convolution
 packed quantization, and grouped matmul schemas do not imply new PyTorch operator
 translations. General recognition of a schema is not exhaustive PyTorch coverage.
 
+Hamming windows use native `HammingWindow-29` for float32 when the installed
+schema provides `alpha` and `beta`. Older schemas retain the explicit PyTorch
+coefficient formula rather than HammingWindow-17's different defaults. Double
+outputs retain double arithmetic because the native ONNX function computes in
+float32; half and bfloat16 retain ATen's rounding after each arithmetic step.
+Zero- and one-element windows are emitted directly. All four functional ATen
+Hamming overloads are supported; `torch.export` specializes their integer length.
+
 ## Validation and runtime boundaries
 
 `tests/exporter/test_opsets.py` checks graph structure, target imports and full

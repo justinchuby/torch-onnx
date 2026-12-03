@@ -39,7 +39,11 @@ class _Model(torch.nn.Module):
 def _compare(function, args, optimize, *, reference=True, opset=18):
     expected = function(*args).numpy()
     program = torch_onnx.export(
-        _Model(function), args, opset_version=opset, optimize=optimize, verbose=False
+        _Model(function).eval(),
+        args,
+        opset_version=opset,
+        optimize=optimize,
+        verbose=False,
     )
     proto = ir.to_proto(program.model)
     onnx.checker.check_model(proto, full_check=True)

@@ -1277,6 +1277,39 @@ def aten_multinomial(
     replacement: bool = False,
 ) -> ir.Value:
     """multinomial(Tensor self, int num_samples, bool replacement=False, *, Generator? generator=None) -> Tensor"""
+    if not replacement:
+        shape = common_ops.require_shape(op, self)
+        if isinstance(shape[-1], int) and num_samples > shape[-1]:
+            raise ValueError(
+                f"multinomial without replacement requested {num_samples} samples "
+                f"from {shape[-1]} categories. Reduce num_samples or use replacement=True."
+            )
+        # Gumbel top-k samples weighted categories without replacement, unlike
+        # ONNX Multinomial, which always samples with replacement.
+        dtype = (
+            ir.DataType.DOUBLE
+            if self.dtype == ir.DataType.DOUBLE
+            else ir.DataType.FLOAT
+        )
+        probabilities = op.Cast(self, to=dtype)
+        uniform = op.RandomUniformLike(
+            probabilities,
+            low=1.1754943508222875e-38,
+            high=1.0,
+            dtype=dtype,
+            output_types=[ir.TensorType(dtype)],
+        )
+        scores = op.Sub(op.Log(probabilities), op.Log(op.Neg(op.Log(uniform))))
+        _, indices = op.TopK(
+            scores,
+            [num_samples],
+            axis=-1,
+            largest=1,
+            sorted=1,
+            outputs=2,
+            output_types=[ir.TensorType(dtype), ir.TensorType(ir.DataType.INT64)],
+        )
+        return indices
     # ONNX Multinomial doesn't support 1D input
     if len(common_ops.require_shape(op, self)) == 1:
         unsqueezed_input = op.Unsqueeze(self, [0])

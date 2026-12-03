@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
@@ -73,12 +74,58 @@ def _aten_avg_pool_onnx(
     pads: Sequence[int],
     ceil_mode: bool,
     count_include_pad: bool,
+    divisor_override: int | None = None,
 ) -> ir.Value:
     self_rank_is_unbatched_rank = (
         len(common_ops.require_shape(op, self)) == len(kernel_shape) + 1
     )
     if self_rank_is_unbatched_rank:  # C,H,W -> N,C,H,W and N=1
         self = op.Unsqueeze(self, [0])
+
+    if divisor_override is not None:
+        # Materialize complete zero-padded windows so AveragePool divides every
+        # sum by the kernel volume, including partial ceil-mode end windows.
+        spatial = op.Shape(self, start=2)
+        pad_start = list(pads[: len(kernel_shape)])
+        padded = op.Add(
+            spatial, op.constant([2 * p for p in pad_start], dtype=ir.DataType.INT64)
+        )
+        numerator = op.Sub(padded, list(kernel_shape))
+        if ceil_mode:
+            numerator = op.Add(numerator, [s - 1 for s in strides])
+        output_size = op.Add(op.Div(numerator, list(strides)), 1)
+        if ceil_mode:
+            last_start = op.Mul(op.Sub(output_size, 1), list(strides))
+            output_size = op.Sub(
+                output_size,
+                op.Cast(
+                    op.GreaterOrEqual(last_start, op.Add(spatial, pad_start)),
+                    to=ir.DataType.INT64,
+                ),
+            )
+        required = op.Add(
+            op.Mul(op.Sub(output_size, 1), list(strides)), list(kernel_shape)
+        )
+        extra = op.Max(op.Sub(required, padded), 0)
+        padding = op.Concat(
+            op.constant([0, 0, *pad_start, 0, 0], dtype=ir.DataType.INT64),
+            op.Add(extra, pad_start),
+            axis=0,
+        )
+        self = op.Pad(self, padding)
+        result = op.AveragePool(
+            self,
+            kernel_shape=kernel_shape,
+            strides=strides,
+            output_types=[self.type],
+        )
+        result = op.Div(
+            op.Mul(result, op.cast_like(math.prod(kernel_shape), self)),
+            op.cast_like(divisor_override, self),
+        )
+        if self_rank_is_unbatched_rank:
+            result = op.Squeeze(result, [0])
+        return result
 
     result = op.AveragePool(
         self,
@@ -143,21 +190,15 @@ def aten_avg_pool2d(
         op, expand_size, kernel_size, stride, padding
     )
 
-    # TODO: if want to support divisor_override argument, need to op.Mul(result, mask)
-    # mask = [
-    #    1, 2, 3, S,..3, 2, 1
-    #    2, 4, 6, 2S, 6, 4, 2
-    #    3, 6, 9, 3S, 9, 6, 3
-    #    S, 2S,3S,SS,3S,2S, S
-    #    3, 6, 9, 3S, 9, 6, 3
-    #    2, 4, 6, 2S, 6, 4, 2
-    #    1, 2, 3, S,..3, 2, 1
-    # ]
-    # S is stride size, in this case S=4,
-    # S may dup lot of times according to the image size
-
     return _aten_avg_pool_onnx(
-        op, self, kernel_shape, strides, pads, ceil_mode, count_include_pad
+        op,
+        self,
+        kernel_shape,
+        strides,
+        pads,
+        ceil_mode,
+        count_include_pad,
+        divisor_override,
     )
 
 
@@ -183,21 +224,15 @@ def aten_avg_pool3d(
         op, expand_size, kernel_size, stride, padding
     )
 
-    # TODO: if want to support divisor_override argument, need to op.Mul(result, mask)
-    # mask = [
-    #    1, 2, 3, S,..3, 2, 1
-    #    2, 4, 6, 2S, 6, 4, 2
-    #    3, 6, 9, 3S, 9, 6, 3
-    #    S, 2S,3S,SS,3S,2S, S
-    #    3, 6, 9, 3S, 9, 6, 3
-    #    2, 4, 6, 2S, 6, 4, 2
-    #    1, 2, 3, S,..3, 2, 1
-    # ]
-    # S is stride size, in this case S=4,
-    # S may dup lot of times according to the image size
-
     return _aten_avg_pool_onnx(
-        op, self, kernel_shape, strides, pads, ceil_mode, count_include_pad
+        op,
+        self,
+        kernel_shape,
+        strides,
+        pads,
+        ceil_mode,
+        count_include_pad,
+        divisor_override,
     )
 
 
@@ -1531,10 +1566,11 @@ def _attention(op: TranslationContext, query, key, value, attn_mask, scale, drop
     key_transposed = op.Transpose(key, perm=[*range(rank - 2), rank - 1, rank - 2])
     # https://github.com/pytorch/pytorch/blob/12da0c70378b5be9135c6fda62a9863bce4a4818/aten/src/ATen/native/transformers/attention.cpp#L653
     # Scale q, k before matmul for stability see https://tinyurl.com/sudb9s96 for math.
-    query_scaled = op.Mul(query, op.Sqrt(scale))
+    scale_sqrt = op.Sqrt(op.Abs(scale))
+    query_scaled = op.Mul(query, op.Mul(scale_sqrt, op.Sign(scale)))
     key_scaled = op.Mul(
         key_transposed,
-        op.cast_like(op.Sqrt(scale), key_transposed),
+        op.cast_like(scale_sqrt, key_transposed),
     )
     logits = op.MatMul(query_scaled, key_scaled)
     boolean_mask = attn_mask is not None and attn_mask.dtype == ir.DataType.BOOL
@@ -1691,9 +1727,18 @@ def aten__upsample_bicubic2d_aa(
 ) -> ir.Value:
     """_upsample_bicubic2d_aa(Tensor self, SymInt[2] output_size, bool align_corners, float? scales_h=None, float? scales_w=None) -> Tensor"""
 
-    # NOTE: Based on experimentation, scales_h and scales_w are always ignored in PyTorch,
-    # unless when align_corners is True, in which case we do not know what is going on.
     coordinate_transformation_mode = _get_upsample_align_corners_mode(op, align_corners)
+    if scales_h is not None and scales_w is not None:
+        return _aten_upsample_scales(
+            op,
+            self,
+            [scales_h, scales_w],
+            mode="cubic",
+            coordinate_transformation_mode=coordinate_transformation_mode,
+            antialias=1,
+            cubic_coeff_a=-0.5,
+            exclude_outside=1,
+        )
     # PyTorch uses cubic_coeff_a=-0.5 (Keys interpolation, PIL-compatible) when
     # antialias=True, as opposed to -0.75 (OpenCV-compatible) for the non-antialias case.
     # exclude_outside=1 matches PyTorch's antialias kernel, which drops out-of-bounds
@@ -1777,9 +1822,17 @@ def aten__upsample_bilinear2d_aa(
 ) -> ir.Value:
     """_upsample_bilinear2d_aa(Tensor self, SymInt[2] output_size, bool align_corners, float? scales_h=None, float? scales_w=None) -> Tensor"""
 
-    # NOTE: Based on experimentation, scales_h and scales_w are always ignored in PyTorch,
-    # unless when align_corners is True, in which case we do not know what is going on.
     coordinate_transformation_mode = _get_upsample_align_corners_mode(op, align_corners)
+    if scales_h is not None and scales_w is not None:
+        return _aten_upsample_scales(
+            op,
+            self,
+            [scales_h, scales_w],
+            mode="linear",
+            coordinate_transformation_mode=coordinate_transformation_mode,
+            antialias=1,
+            exclude_outside=1,
+        )
     # exclude_outside=1 matches PyTorch's antialias kernel, which drops out-of-bounds
     # samples from the filter window and renormalizes the remaining weights so they
     # sum to 1. Without it the ONNX Resize keeps phantom out-of-bounds weight in the

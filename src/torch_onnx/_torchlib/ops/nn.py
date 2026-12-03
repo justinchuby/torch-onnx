@@ -37,9 +37,9 @@ def _validate_attention_heads(
         # Dynamic head counts are checked by the ONNX runtime, not Python comparisons.
         return
     if enable_gqa:
-        if not (k > 0 and q > k == v and q % k == 0):
+        if not (k > 0 and q >= k == v and q % k == 0):
             raise ValueError(
-                "SDPA (GQA or MQA) requires positive kv heads, q_num_heads > kv_num_heads and divisible head counts."
+                "SDPA (GQA or MQA) requires positive kv heads, q_num_heads >= kv_num_heads and divisible head counts."
             )
     elif not q == k == v:
         raise ValueError(
@@ -169,6 +169,14 @@ def aten_scaled_dot_product_attention_23(
 
     # Attention onnx op can only handle non-training scenarios where dropout is disabled.
     if dropout_p == 0:
+        if scale is not None and scale <= 0:
+            # Attention kernels reject nonpositive scales. Absorb the scale into
+            # Q while retaining the native operator and an accepted scale=1.
+            scaled_query = op.Mul(query, op.cast_like(scale, query))
+            scaled_query.type = query.type
+            scaled_query.shape = query.shape
+            query = scaled_query
+            scale = 1.0
         # NOTE: num_heads attributes (q_num_heads/kv_num_heads) should not be specified for 4D.
         # They are not populated with 4D inputs because this information directly comes from input shapes:
         # `q_num_heads=query.shape[1]` and `kv_num_heads=key.shape[1]`.
@@ -337,10 +345,11 @@ def _aten_scaled_dot_product_attention_no_mask_onnx(
 
     # https://github.com/pytorch/pytorch/blob/12da0c70378b5be9135c6fda62a9863bce4a4818/aten/src/ATen/native/transformers/attention.cpp#L653
     # Scale q, k before matmul for stability see https://tinyurl.com/sudb9s96 for math
-    query_scaled = op.Mul(query, op.Sqrt(scale))
+    scale_sqrt = op.Sqrt(op.Abs(scale))
+    query_scaled = op.Mul(query, op.Mul(scale_sqrt, op.Sign(scale)))
     key_transposed_scaled = op.Mul(
         key_transposed,
-        op.cast_like(op.Sqrt(scale), key_transposed),
+        op.cast_like(scale_sqrt, key_transposed),
     )
     attn_weight = op.Softmax(
         op.MatMul(query_scaled, key_transposed_scaled),
@@ -380,8 +389,9 @@ def _aten_scaled_dot_product_attention_float_mask_onnx(
 
     # https://github.com/pytorch/pytorch/blob/12da0c70378b5be9135c6fda62a9863bce4a4818/aten/src/ATen/native/transformers/attention.cpp#L653
     # Scale q, k before matmul for stability see https://tinyurl.com/sudb9s96 for math
-    query_scaled = op.Mul(query, op.Sqrt(scale))
-    key_transposed_scaled = op.Mul(key_transposed, op.Sqrt(scale))
+    scale_sqrt = op.Sqrt(op.Abs(scale))
+    query_scaled = op.Mul(query, op.Mul(scale_sqrt, op.Sign(scale)))
+    key_transposed_scaled = op.Mul(key_transposed, scale_sqrt)
     attn_weight = op.Softmax(
         op.Add(
             op.MatMul(query_scaled, key_transposed_scaled),

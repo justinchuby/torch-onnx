@@ -1960,6 +1960,7 @@ def export(
         _ir_passes.rename_inputs(onnx_program.model, input_names)
     if output_names:
         _ir_passes.rename_outputs(onnx_program.model, output_names)
+    ir_common_passes.NameFixPass()(onnx_program.model)
 
     if not verify:
         # Return if verification is not requested

@@ -1882,6 +1882,11 @@ def aten_amax(
 ) -> ir.Value:
     """amax(Tensor self, int[1] dim=[], bool keepdim=False) -> Tensor"""
 
+    if self.dtype == ir.DataType.BOOL:
+        return op.Cast(
+            aten_amax(op, op.Cast(self, to=ir.DataType.INT64), dim, keepdim),
+            to=ir.DataType.BOOL,
+        )
     if dim is None:
         # dim defaults to the empty list in the aten schema, which means reduce every
         # dimension. noop_with_empty_axes keeps its default of 0, so ReduceMax without
@@ -1900,6 +1905,11 @@ def aten_amin(
 ) -> ir.Value:
     """amin(Tensor self, int[1] dim=[], bool keepdim=False) -> Tensor"""
 
+    if self.dtype == ir.DataType.BOOL:
+        return op.Cast(
+            aten_amin(op, op.Cast(self, to=ir.DataType.INT64), dim, keepdim),
+            to=ir.DataType.BOOL,
+        )
     if dim is None:
         # dim defaults to the empty list in the aten schema, which means reduce every
         # dimension. noop_with_empty_axes keeps its default of 0, so ReduceMin without
@@ -2632,7 +2642,7 @@ def aten_masked_scatter(
 def aten_max(op: TranslationContext, self: ir.Value) -> ir.Value:
     """max(Tensor self) -> Tensor"""
 
-    return op.ReduceMax(self, keepdims=False)
+    return aten_amax(op, self)
 
 
 @onnx_impl(aten.max.dim)
@@ -2641,6 +2651,11 @@ def aten_max_dim(
 ) -> tuple[ir.Value, ir.Value]:
     """max.dim(Tensor self, int dim, bool keepdim=False) -> (Tensor values, Tensor indices)"""
 
+    if self.dtype == ir.DataType.BOOL:
+        values, indices = aten_max_dim(
+            op, op.Cast(self, to=ir.DataType.INT64), dim, keepdim
+        )
+        return op.Cast(values, to=ir.DataType.BOOL), indices
     if len(common_ops.require_shape(op, self)) == 0:
         result = self
         indices = op.constant(0, dtype=ir.DataType.INT64)
@@ -2767,7 +2782,7 @@ def aten_mean_dim_complex(
 def aten_min(op: TranslationContext, self: ir.Value) -> ir.Value:
     """min(Tensor self) -> Tensor"""
 
-    return op.ReduceMin(self, keepdims=False)
+    return aten_amin(op, self)
 
 
 @onnx_impl(aten.min.dim)
@@ -2775,6 +2790,11 @@ def aten_min_dim(
     op: TranslationContext, self: ir.Value, dim: int, keepdim: bool = False
 ) -> tuple[ir.Value, ir.Value]:
     """min.dim(Tensor self, int dim, bool keepdim=False) -> (Tensor values, Tensor indices)"""
+    if self.dtype == ir.DataType.BOOL:
+        values, indices = aten_min_dim(
+            op, op.Cast(self, to=ir.DataType.INT64), dim, keepdim
+        )
+        return op.Cast(values, to=ir.DataType.BOOL), indices
     if len(common_ops.require_shape(op, self)) == 0:
         result = self
         indices = op.constant(0, dtype=ir.DataType.INT64)

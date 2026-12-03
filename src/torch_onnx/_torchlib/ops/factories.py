@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import functools
+import math
 from typing import TYPE_CHECKING
 
 import onnx_ir as ir
@@ -81,7 +82,6 @@ def _arange_integral_dtype_with_non_integral_args(
     dtype: int,
 ) -> ir.Value:
     """Implements torch.arange for integral dtypes when not all inputs are integral."""
-    builder = op.builder
     if dtype is None:
         dtype = -1
     start_float = op.Cast(start, to=ir.DataType.FLOAT)
@@ -95,9 +95,9 @@ def _arange_integral_dtype_with_non_integral_args(
         to=ir.DataType.INT64,
     )
     index = op.Range(
-        builder.constant(0, dtype=ir.DataType.INT64),
+        op.constant(0, dtype=ir.DataType.INT64),
         length,
-        builder.constant(1, dtype=ir.DataType.INT64),
+        op.constant(1, dtype=ir.DataType.INT64),
     )
 
     if _range_supported(op, dtype):
@@ -128,22 +128,22 @@ def _adjust_args_for_arange_int_dtype(
     step: ir.Value | int | float,
 ) -> tuple[ir.Value, ir.Value, ir.Value]:
     zero = op.Cast(0.0, to=ir.DataType.FLOAT)
-    start = op.Cast(start, to=ir.DataType.FLOAT)
-    end = op.Cast(end, to=ir.DataType.FLOAT)
-    step = op.Cast(step, to=ir.DataType.FLOAT)
+    start_value: ir.Value = op.Cast(start, to=ir.DataType.FLOAT)
+    end_value: ir.Value = op.Cast(end, to=ir.DataType.FLOAT)
+    step_value: ir.Value = op.Cast(step, to=ir.DataType.FLOAT)
 
-    start = op.Where(
-        op.Less(start, zero),
-        op.Ceil(start),
-        start,
+    start_value = op.Where(
+        op.Less(start_value, zero),
+        op.Ceil(start_value),
+        start_value,
     )
-    start = op.Where(
-        op.Less(step, zero),
-        op.Floor(start),
-        start,
+    start_value = op.Where(
+        op.Less(step_value, zero),
+        op.Floor(start_value),
+        start_value,
     )
 
-    return (start, end, step)
+    return (start_value, end_value, step_value)
 
 
 @onnx_impl(aten.arange.default)
@@ -156,11 +156,10 @@ def aten_arange(
     pin_memory: bool = False,
 ) -> ir.Value:
     """arange(Scalar end, *, ScalarType? dtype=None, Layout? layout=None, Device? device=None, bool? pin_memory=None) -> Tensor"""
-    builder = op.builder
     if dtype is None:
         dtype = -1
     if dtype == ir.DataType.DOUBLE and not isinstance(end, ir.Value):
-        end = builder.constant(end, dtype=ir.DataType.DOUBLE)
+        end = op.constant(end, dtype=ir.DataType.DOUBLE)
 
     if dtype == -1:
         dtype = ir.DataType.INT64 if _is_integral_scalar(op, end) else ir.DataType.FLOAT
@@ -186,8 +185,8 @@ def aten_arange(
         # which Range does not support. The output type is ensured because the output
         # is casted to the specified dtype.
         end = op.Cast(end, to=ir.DataType.FLOAT)
-        zero = builder.constant(0.0, dtype=ir.DataType.FLOAT)
-        one = builder.constant(1.0, dtype=ir.DataType.FLOAT)
+        zero = op.constant(0.0, dtype=ir.DataType.FLOAT)
+        one = op.constant(1.0, dtype=ir.DataType.FLOAT)
         result = op.Cast(op.Range(zero, end, one), to=dtype)
 
     return result
@@ -204,19 +203,18 @@ def aten_arange_start(
     pin_memory: bool = False,
 ) -> ir.Value:
     """arange.start(Scalar start, Scalar end, *, ScalarType? dtype=None, Layout? layout=None, Device? device=None, bool? pin_memory=None) -> Tensor"""
-    builder = op.builder
     if dtype is None:
         dtype = -1
     if dtype == ir.DataType.DOUBLE:
         start = (
             start
             if isinstance(start, ir.Value)
-            else builder.constant(start, dtype=ir.DataType.DOUBLE)
+            else op.constant(start, dtype=ir.DataType.DOUBLE)
         )
         end = (
             end
             if isinstance(end, ir.Value)
-            else builder.constant(end, dtype=ir.DataType.DOUBLE)
+            else op.constant(end, dtype=ir.DataType.DOUBLE)
         )
 
     if dtype == -1:
@@ -248,7 +246,7 @@ def aten_arange_start(
         # is casted to the specified dtype.
         end = op.Cast(end, to=ir.DataType.FLOAT)
         start = op.Cast(start, to=ir.DataType.FLOAT)
-        one = builder.constant(1.0, dtype=ir.DataType.FLOAT)
+        one = op.constant(1.0, dtype=ir.DataType.FLOAT)
         result = op.Cast(op.Range(start, end, one), to=dtype)
 
     return result
@@ -266,24 +264,23 @@ def aten_arange_start_step(
     pin_memory: bool = False,
 ) -> ir.Value:
     """arange.start_step(Scalar start, Scalar end, Scalar step=1, *, ScalarType? dtype=None, Layout? layout=None, Device? device=None, bool? pin_memory=None) -> Tensor"""
-    builder = op.builder
     if dtype is None:
         dtype = -1
     if dtype == ir.DataType.DOUBLE:
         start = (
             start
             if isinstance(start, ir.Value)
-            else builder.constant(start, dtype=ir.DataType.DOUBLE)
+            else op.constant(start, dtype=ir.DataType.DOUBLE)
         )
         end = (
             end
             if isinstance(end, ir.Value)
-            else builder.constant(end, dtype=ir.DataType.DOUBLE)
+            else op.constant(end, dtype=ir.DataType.DOUBLE)
         )
         step = (
             step
             if isinstance(step, ir.Value)
-            else builder.constant(step, dtype=ir.DataType.DOUBLE)
+            else op.constant(step, dtype=ir.DataType.DOUBLE)
         )
 
     if dtype == -1:
@@ -377,7 +374,6 @@ def aten_linspace(
     pin_memory: bool = False,
 ) -> ir.Value:
     """linspace(Scalar start, Scalar end, int steps, *, ScalarType? dtype=None, Layout? layout=None, Device? device=None, bool? pin_memory=None) -> Tensor"""
-    builder = op.builder
     if dtype is None:
         dtype = -1
 
@@ -387,21 +383,21 @@ def aten_linspace(
         start = (
             start
             if isinstance(start, ir.Value)
-            else builder.constant(start, dtype=ir.DataType.DOUBLE)
+            else op.constant(start, dtype=ir.DataType.DOUBLE)
         )
         end = (
             end
             if isinstance(end, ir.Value)
-            else builder.constant(end, dtype=ir.DataType.DOUBLE)
+            else op.constant(end, dtype=ir.DataType.DOUBLE)
         )
 
     if isinstance(steps, int) and steps == 0:
         return aten_full(
-            op, builder.constant([0], dtype=ir.DataType.INT64), 0.0, dtype=dtype
+            op, op.constant([0], dtype=ir.DataType.INT64), 0.0, dtype=dtype
         )
     if isinstance(steps, int) and steps == 1:
         return aten_full(
-            op, builder.constant([steps], dtype=ir.DataType.INT64), start, dtype=dtype
+            op, op.constant([steps], dtype=ir.DataType.INT64), start, dtype=dtype
         )
 
     # For integer output dtypes, cast start/end to the target dtype first
@@ -480,7 +476,7 @@ def aten_empty_like(
         dtype = -1
 
     if dtype == -1 or dtype is None:
-        zero = op.CastLike(0, self)
+        zero = op.cast_like(0, self)
     else:
         zero = op.Cast(0, to=dtype)
 
@@ -514,7 +510,11 @@ def aten_fill(op: TranslationContext, self: ir.Value, value: ir.Value) -> ir.Val
     """fill.Tensor(Tensor self, Tensor value) -> Tensor"""
 
     # Cast the value before Expand so it can be constant folded
-    value = op.CastLike(value, self)
+    value = (
+        op.constant(value, dtype=common_ops.require_dtype(op, self))
+        if isinstance(value, bool | int | float)
+        else op.cast_like(value, self)
+    )
     shape = op.Shape(self)
     return op.Expand(value, shape)
 
@@ -535,7 +535,14 @@ def aten_full(
     size = common_ops.merge_dims(op, size)
 
     if dtype != -1:
-        fill_value = op.Cast(fill_value, to=dtype)
+        fill_value = (
+            op.constant(fill_value, dtype=ir.DataType(dtype))
+            if isinstance(fill_value, bool | int | float)
+            else op.Cast(fill_value, to=dtype)
+        )
+    elif isinstance(fill_value, bool | int | float):
+        # In particular, a Python float follows torch's current default dtype.
+        fill_value = _promotion.promote(op, fill_value)[0]
 
     size = op.Cast(size, to=ir.DataType.INT64)
     return op.Expand(fill_value, size)
@@ -556,10 +563,14 @@ def aten_full_like(
     if dtype is None:
         dtype = -1
 
-    if dtype == -1:
-        fill_value = op.CastLike(fill_value, self)
-    else:
-        fill_value = op.Cast(fill_value, to=dtype)
+    target_dtype = (
+        common_ops.require_dtype(op, self) if dtype == -1 else ir.DataType(dtype)
+    )
+    fill_value = (
+        op.constant(fill_value, dtype=target_dtype)
+        if isinstance(fill_value, bool | int | float)
+        else op.Cast(fill_value, to=target_dtype)
+    )
 
     self_shape = op.Shape(self)
     return op.Expand(fill_value, self_shape)
@@ -583,7 +594,7 @@ def aten_new_empty(
     # using zero to simulate empty array
     result = op.ConstantOfShape(size)
     if dtype == -1:
-        return op.CastLike(result, self)
+        return op.cast_like(result, self)
     return op.Cast(result, to=dtype)
 
 
@@ -606,7 +617,7 @@ def aten_new_empty_strided(
     # using zero to simulate empty array
     zero = op.ConstantOfShape(target_size)
     if dtype == -1:
-        return op.CastLike(zero, self)
+        return op.cast_like(zero, self)
     return op.Cast(zero, to=dtype)
 
 
@@ -627,7 +638,7 @@ def aten_new_full(
         dtype = -1
     size = common_ops.merge_dims(op, size)
     if dtype == -1:
-        fill_value = op.CastLike(fill_value, self)
+        fill_value = op.cast_like(fill_value, self)
     else:
         fill_value = op.Cast(fill_value, to=dtype)
     return op.Expand(fill_value, size)
@@ -644,15 +655,14 @@ def aten_new_ones(
     pin_memory: bool = False,
 ) -> ir.Value:
     """new_ones(Tensor self, SymInt[] size, *, ScalarType? dtype=None, Layout? layout=None, Device? device=None, bool? pin_memory=None) -> Tensor"""
-    builder = op.builder
     if dtype is None:
         dtype = -1
     size = common_ops.merge_dims(op, size)
 
-    one = builder.constant(1.0, dtype=ir.DataType.FLOAT)
+    one = op.constant(1.0, dtype=ir.DataType.FLOAT)
     result = op.Expand(one, size)
     if dtype == -1:
-        return op.CastLike(result, self)
+        return op.cast_like(result, self)
     return op.Cast(result, to=dtype)
 
 
@@ -673,7 +683,7 @@ def aten_new_zeros(
 
     result = op.ConstantOfShape(size)
     if dtype == -1:
-        return op.CastLike(result, self)
+        return op.cast_like(result, self)
     return op.Cast(result, to=dtype)
 
 
@@ -687,14 +697,13 @@ def aten_ones(
     pin_memory: bool = False,
 ):
     """ones(SymInt[] size, *, ScalarType? dtype=None, Layout? layout=None, Device? device=None, bool? pin_memory=None) -> Tensor"""
-    builder = op.builder
     if dtype is None:
         dtype = ir.DataType.FLOAT
     size = common_ops.merge_dims(op, size)
     if dtype == -1:
         dtype = ir.DataType.FLOAT
     size = op.Cast(size, to=ir.DataType.INT64)
-    one = builder.constant(1.0, dtype=ir.DataType.FLOAT)
+    one = op.constant(1.0, dtype=ir.DataType.FLOAT)
     one = op.Cast(one, to=dtype)
     return op.Expand(one, size)
 
@@ -719,7 +728,7 @@ def aten_ones_like(
     if dtype is None:
         dtype = -1
 
-    one = op.CastLike(1, self) if dtype == -1 else op.Cast(1, to=dtype)
+    one = op.cast_like(1, self) if dtype == -1 else op.Cast(1, to=dtype)
     shape = op.Shape(self)
     return op.Expand(one, shape)
 
@@ -762,7 +771,7 @@ def aten_zeros_like(
     if dtype is None:
         dtype = -1
 
-    zero = op.CastLike(0, self) if dtype == -1 else op.Cast(0, to=dtype)
+    zero = op.cast_like(0, self) if dtype == -1 else op.Cast(0, to=dtype)
 
     shape = op.Shape(self)
     return op.Expand(zero, shape)
@@ -770,117 +779,200 @@ def aten_zeros_like(
 
 @onnx_impl(aten.tensor.bool)
 def aten_tensor_bool(op: TranslationContext, self: bool, dtype: int) -> ir.Value:
-    builder = op.builder
     if dtype is None:
         dtype = ir.DataType.BOOL
-    tensor = builder.constant(self, dtype=ir.DataType.INT64)
+    tensor = op.constant(self, dtype=ir.DataType.INT64)
     return op.Cast(tensor, to=dtype)
 
 
 @onnx_impl(aten.tensor.float)
 def aten_tensor_float(op: TranslationContext, self: float, dtype: int) -> ir.Value:
-    builder = op.builder
     if dtype is None:
         dtype = ir.DataType.FLOAT
-    tensor = builder.constant(self, dtype=ir.DataType.FLOAT)
+    tensor = op.constant(self, dtype=ir.DataType.FLOAT)
     return op.Cast(tensor, to=dtype)
 
 
 @onnx_impl(aten.tensor.int)
 def aten_tensor_int(op: TranslationContext, self: int, dtype: int) -> ir.Value:
-    builder = op.builder
     if dtype is None:
         dtype = ir.DataType.INT64
-    tensor = builder.constant(self, dtype=ir.DataType.INT64)
+    tensor = op.constant(self, dtype=ir.DataType.INT64)
     return op.Cast(tensor, to=dtype)
 
 
-@onnx_impl(aten.blackman_window.default)
+def _window_dtype(dtype: int | None) -> ir.DataType:
+    if dtype is None or dtype == -1:
+        dtype = _promotion._ONNX_DTYPES[torch.get_default_dtype()]
+    dtype = ir.DataType(dtype)
+    if dtype not in (
+        ir.DataType.FLOAT16,
+        ir.DataType.BFLOAT16,
+        ir.DataType.FLOAT,
+        ir.DataType.DOUBLE,
+    ):
+        raise TypeError("Window functions require a floating-point dtype")
+    return dtype
+
+
+@onnx_impl((aten.blackman_window.default, aten.blackman_window.periodic))
 def aten_blackman_window(
     op: TranslationContext,
     window_length: int,
-    dtype: int = 1,
+    periodic: bool = True,
+    dtype: int | None = None,
     layout: str = "",
     device: str = "",
     pin_memory: bool = False,
 ) -> ir.Value:
-    """blackman_window(int window_length, *, ScalarType? dtype=None, Layout? layout=None, Device? device=None, bool? pin_memory=None) -> Tensor"""
-    if dtype is None:
-        dtype = -1
+    dtype = _window_dtype(dtype)
+    if dtype != ir.DataType.BFLOAT16:
+        return _window(op, "BlackmanWindow", window_length, dtype, periodic)
+    phase = _window_phase(op, window_length, periodic, ir.DataType.FLOAT)
+    result = op.Add(
+        op.Sub(op.cast_like(0.42, phase), op.Mul(op.Cos(phase), 0.5)),
+        op.Mul(op.Cos(op.Mul(phase, 2)), 0.08),
+    )
+    return _finish_window(op, result, window_length, dtype)
 
-    if dtype is None or dtype == -1:
-        dtype = 1
-    return _window(op, "BlackmanWindow", window_length, dtype)
 
-
-@onnx_impl(aten.hamming_window.default)
+@onnx_impl(
+    (
+        aten.hamming_window.default,
+        aten.hamming_window.periodic,
+        aten.hamming_window.periodic_alpha,
+        aten.hamming_window.periodic_alpha_beta,
+    )
+)
 def aten_hamming_window(
     op: TranslationContext,
     window_length: int,
-    dtype: int = 1,
+    periodic: bool = True,
+    alpha: float = 0.54,
+    beta: float = 0.46,
+    dtype: int | None = None,
     layout: str = "",
     device: str = "",
     pin_memory: bool = False,
 ) -> ir.Value:
-    """hamming_window(int window_length, *, ScalarType? dtype=None, Layout? layout=None, Device? device=None, bool? pin_memory=None) -> Tensor"""
-    if dtype is None:
-        dtype = -1
-
-    if dtype is None or dtype == -1:
-        dtype = 1
-    # ONNX uses different alpha/beta values for the Hamming window
-    # Whereas PyTorch uses alpha=0.54, beta=0.46, ONNX uses
-    # alpha=0.543478, beta=0.456522. This causes a slight difference
-    # in the output values, but we still uses the HammingWindow op for performance.
-    return _window(op, "HammingWindow", window_length, dtype)
+    dtype = _window_dtype(dtype)
+    work_dtype = (
+        ir.DataType.DOUBLE if dtype == ir.DataType.DOUBLE else ir.DataType.FLOAT
+    )
+    phase = _window_phase(op, window_length, periodic, work_dtype)
+    result = op.Sub(op.constant(alpha, dtype=phase.dtype), op.Mul(op.Cos(phase), beta))
+    return _finish_window(op, result, window_length, dtype)
 
 
-@onnx_impl(aten.hann_window.default)
+@onnx_impl((aten.hann_window.default, aten.hann_window.periodic))
 def aten_hann_window(
     op: TranslationContext,
     window_length: int,
-    dtype: int = 1,
+    periodic: bool = True,
+    dtype: int | None = None,
     layout: str = "",
     device: str = "",
     pin_memory: bool = False,
 ) -> ir.Value:
-    """hann_window(int window_length, *, ScalarType? dtype=None, Layout? layout=None, Device? device=None, bool? pin_memory=None) -> Tensor"""
-    if dtype is None:
-        dtype = -1
+    dtype = _window_dtype(dtype)
+    if dtype != ir.DataType.BFLOAT16:
+        return _window(op, "HannWindow", window_length, dtype, periodic)
+    return aten_hamming_window(op, window_length, periodic, 0.5, 0.5, dtype)
 
-    if dtype is None or dtype == -1:
-        dtype = 1
-    return _window(op, "HannWindow", window_length, dtype)
+
+@onnx_impl((aten.bartlett_window.default, aten.bartlett_window.periodic))
+def aten_bartlett_window(
+    op: TranslationContext,
+    window_length: int,
+    periodic: bool = True,
+    dtype: int | None = None,
+    layout: str = "",
+    device: str = "",
+    pin_memory: bool = False,
+) -> ir.Value:
+    dtype = _window_dtype(dtype)
+    work_dtype = (
+        ir.DataType.DOUBLE if dtype == ir.DataType.DOUBLE else ir.DataType.FLOAT
+    )
+    fraction = _window_fraction(op, window_length, periodic, work_dtype)
+    result = op.Sub(op.cast_like(1, fraction), op.Abs(op.Sub(fraction, 1)))
+    return _finish_window(op, result, window_length, dtype)
+
+
+@onnx_impl(
+    (aten.kaiser_window.default, aten.kaiser_window.periodic, aten.kaiser_window.beta)
+)
+def aten_kaiser_window(
+    op: TranslationContext,
+    window_length: int,
+    periodic: bool = True,
+    beta: float = 12.0,
+    dtype: int | None = None,
+    layout: str = "",
+    device: str = "",
+    pin_memory: bool = False,
+) -> ir.Value:
+    from torch_onnx._torchlib.ops import _special_math
+
+    dtype = _window_dtype(dtype)
+    work_dtype = (
+        ir.DataType.DOUBLE if dtype == ir.DataType.DOUBLE else ir.DataType.FLOAT
+    )
+    fraction = op.Sub(_window_fraction(op, window_length, periodic, work_dtype), 1)
+    beta_value = op.constant(abs(beta), dtype=work_dtype)
+    argument = op.Mul(
+        op.Sqrt(
+            op.Max(op.Sub(op.cast_like(1, fraction), op.Mul(fraction, fraction)), 0)
+        ),
+        beta_value,
+    )
+    result = op.Div(
+        _special_math.bessel_i(op, argument), _special_math.bessel_i(op, beta_value)
+    )
+    return _finish_window(op, result, window_length, dtype)
+
+
+def _window_fraction(op, length, periodic, dtype):
+    if isinstance(length, int) and length < 0:
+        raise ValueError("Window length must be nonnegative")
+    positions = op.Cast(op.Range(0, length, 1), to=dtype)
+    denominator = length if periodic else op.Sub(length, 1)
+    denominator = op.Cast(op.Max(denominator, 1), to=dtype)
+    return op.Div(op.Mul(positions, 2), denominator)
+
+
+def _window_phase(op, length, periodic, dtype):
+    return op.Mul(_window_fraction(op, length, periodic, dtype), math.pi)
+
+
+def _finish_window(op, result, length, dtype):
+    result = op.Where(op.Equal(length, 1), op.cast_like(1, result), result)
+    return result if result.dtype == dtype else op.Cast(result, to=dtype)
 
 
 def _window(
-    op: TranslationContext, op_type: str, length: int | ir.Value, dtype: int
+    op: TranslationContext,
+    op_type: str,
+    length: int | ir.Value,
+    dtype: int,
+    periodic: bool = True,
 ) -> ir.Value:
-    builder = op.builder
     if isinstance(length, int) and length <= 1:
         if length < 0:
-            raise ValueError(
-                f"{op_type} requires a nonnegative length, got {length}; pass length >= 0."
-            )
-        return builder.constant([1] * length, dtype=ir.DataType(dtype))
-    if isinstance(length, int):
-        return builder.call(
-            op_type,
-            length,
-            output_datatype=dtype,
-            _output_types=[ir.TensorType(ir.DataType(dtype))],
-        )[0]
-    # ONNX window schemas reject zero; slice a valid window for empty outputs.
-    safe_length = op.Max(length, 2)
-    window = builder.call(
+            raise ValueError(f"{op_type} requires a nonnegative length, got {length}")
+        return op.constant([1] * length, dtype=ir.DataType(dtype))
+    safe_length = length if isinstance(length, int) else op.Max(length, 2)
+    window = op.builder.call(
         op_type,
         safe_length,
         output_datatype=dtype,
+        periodic=periodic,
         _output_types=[ir.TensorType(ir.DataType(dtype))],
     )[0]
+    if isinstance(length, int):
+        return window
     result = op.Slice(window, [0], op.Reshape(length, [1]))
-    one = builder.constant(1, dtype=ir.DataType(dtype))
-    return op.Where(op.Equal(length, 1), one, result)
+    return _finish_window(op, result, length, dtype)
 
 
 @onnx_impl(aten.bernoulli.default)
@@ -905,7 +997,7 @@ def aten_bernoulli_p(op: TranslationContext, self: ir.Value, p: float) -> ir.Val
         self_float, high=1.0, low=0.0, output_types=[self_float.type]
     )
     sampled = op.Less(rands, p)
-    return op.CastLike(sampled, self)
+    return op.cast_like(sampled, self)
 
 
 @onnx_impl(aten.normal_functional.default)
@@ -953,7 +1045,7 @@ def aten_normal_float_tensor(
 ) -> ir.Value:
     """normal.float_Tensor(float mean, Tensor std, *, Generator? generator=None) -> Tensor"""
 
-    mean_casted = op.CastLike(mean, std)
+    mean_casted = op.cast_like(mean, std)
     sampled = op.RandomNormalLike(std, mean=0.0, scale=1.0, output_types=[std.type])
     # Transform the distribution to the mean and std
     return op.Add(op.Mul(std, sampled), mean_casted)
@@ -968,7 +1060,7 @@ def aten_normal_tensor_float(
     sampled = op.RandomNormalLike(mean, mean=0.0, scale=1.0, output_types=[mean.type])
     # Transform the distribution to the mean and std
     return op.Add(
-        op.Mul(op.CastLike(std, sampled), sampled),
+        op.Mul(op.cast_like(std, sampled), sampled),
         mean,
     )
 
@@ -1045,7 +1137,7 @@ def aten_randint(
     shaper = op.ConstantOfShape(size)
     rand = op.RandomUniformLike(shaper, output_types=[shaper.type])
     # Scale to [0, high] first
-    rand_scaled = op.Mul(rand, op.CastLike(high, rand))
+    rand_scaled = op.Mul(rand, op.cast_like(high, rand))
     # Round to ints
     rand_int = op.Floor(rand_scaled)
     return op.Cast(rand_int, to=dtype)
@@ -1096,11 +1188,11 @@ def aten_randint_like(
     self_float = op.Cast(self, to=ir.DataType.FLOAT)
     rand = op.RandomUniformLike(self_float, output_types=[self_float.type])
     # Scale to [0, high] first
-    rand_scaled = op.Mul(rand, op.CastLike(high, rand))
+    rand_scaled = op.Mul(rand, op.cast_like(high, rand))
     # Round to ints
     rand_int = op.Floor(rand_scaled)
     if dtype == -1:
-        return op.CastLike(rand_int, self)
+        return op.cast_like(rand_int, self)
     return op.Cast(rand_int, to=dtype)
 
 
@@ -1132,7 +1224,7 @@ def aten_randint_like_low_dtype(
     # Round to ints
     rand_int = op.Floor(rand_translated)
     if dtype == -1:
-        return op.CastLike(rand_int, self)
+        return op.cast_like(rand_int, self)
     return op.Cast(rand_int, to=dtype)
 
 
@@ -1201,3 +1293,32 @@ def aten_multinomial(
     if len(common_ops.require_shape(op, self)) == 1:
         result = op.Squeeze(result, [0])
     return result
+
+
+@onnx_impl((aten.randperm.default, aten.randperm.generator))
+def aten_randperm(
+    op: TranslationContext,
+    n: ir.Value,
+    generator=None,
+    dtype: int = ir.DataType.INT64,
+    layout: str = "",
+    device: str = "",
+    pin_memory: bool = False,
+) -> ir.Value:
+    """A permutation from sorted random keys, without promising Torch RNG identity."""
+    if generator is not None:
+        raise NotImplementedError(
+            "Exporting randperm with an explicit Generator is unsupported."
+        )
+    n = op.Cast(n, to=ir.DataType.INT64)
+    shaper = op.Expand(op.constant(0.0, dtype=ir.DataType.DOUBLE), op.Reshape(n, [1]))
+    # Double precision keys make accidental ties much less likely than float32.
+    keys = op.RandomUniformLike(
+        shaper,
+        dtype=ir.DataType.DOUBLE,
+        output_types=[ir.TensorType(ir.DataType.DOUBLE)],
+    )
+    _, indices = op.TopK(
+        keys, op.Reshape(n, [1]), axis=0, largest=0, sorted=1, outputs=2
+    )
+    return op.Cast(indices, to=ir.DataType.INT64 if dtype in (None, -1) else dtype)

@@ -7,22 +7,29 @@ from __future__ import annotations
 import math
 import operator
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
 
 import numpy as np
 import onnx_ir as ir
 import torch
 
+from torch_onnx._ir_builder import TranslationContext
 from torch_onnx._torchlib._torchlib_registry import onnx_impl
 from torch_onnx._torchlib.ops import _promotion
 from torch_onnx._torchlib.ops import common as common_ops
 
-if TYPE_CHECKING:
-    from torch_onnx._ir_builder import TranslationContext
-
-
 aten = torch.ops.aten
 prims = torch.ops.prims
+
+
+def _floating_unary(op: TranslationContext, name: str, self: ir.Value) -> ir.Value:
+    """Widen BF16 losslessly when the requested operator schema excludes it."""
+    dtype = common_ops.require_dtype(op, self)
+    if dtype == ir.DataType.BFLOAT16:
+        schema = op.builder._get_schema(name, "", op.builder.opset)
+        if self.type not in schema.inputs[0].type_constraint.allowed_types:
+            result = getattr(op, name)(op.Cast(self, to=ir.DataType.FLOAT))
+            return op.Cast(result, to=dtype)
+    return getattr(op, name)(self)
 
 
 @onnx_impl((aten.abs.default, operator.abs))
@@ -61,7 +68,7 @@ def aten_acos(op: TranslationContext, self: ir.Value) -> ir.Value:
     """acos(Tensor self) -> Tensor"""
     (self,) = _promotion.promote(op, self, kind="INT_TO_FLOAT")
 
-    return op.Acos(self)
+    return _floating_unary(op, "Acos", self)
 
 
 @onnx_impl(aten.acosh.default)
@@ -86,8 +93,7 @@ def aten_add(
         return op.Or(self, other)
 
     if alpha != 1.0:
-        alpha = op.CastLike(alpha, other)
-        other = op.Mul(other, alpha)
+        other = op.Mul(other, op.cast_like(alpha, other))
     return op.Add(self, other)
 
 
@@ -199,7 +205,7 @@ def aten_asin(op: TranslationContext, self: ir.Value) -> ir.Value:
     """asin(Tensor self) -> Tensor"""
     (self,) = _promotion.promote(op, self, kind="INT_TO_FLOAT")
 
-    return op.Asin(self)
+    return _floating_unary(op, "Asin", self)
 
 
 @onnx_impl(aten.asinh.default)
@@ -215,7 +221,7 @@ def aten_atan(op: TranslationContext, self: ir.Value) -> ir.Value:
     """atan(Tensor self) -> Tensor"""
     (self,) = _promotion.promote(op, self, kind="INT_TO_FLOAT")
 
-    return op.Atan(self)
+    return _floating_unary(op, "Atan", self)
 
 
 @onnx_impl(aten.atan2.default)
@@ -426,7 +432,6 @@ def aten_bitwise_right_shift(
 ) -> ir.Value:
     """bitwise_right_shift.Tensor(Tensor self, Tensor other) -> Tensor"""
     self, other = _promotion.promote(op, self, other)
-    builder = op.builder
     if not (self.dtype == other.dtype or self.dtype is None or other.dtype is None):
         raise ValueError(
             f"aten_bitwise_right_shift requires matching tensor dtypes, got {self.dtype} and {other.dtype}. Cast operands to the same dtype before translation."
@@ -443,19 +448,19 @@ def aten_bitwise_right_shift(
     if dtype.bitwidth == 8:
         unsigned_dtype = ir.DataType.UINT8
         signed_dtype = ir.DataType.INT8
-        mask = builder.constant(0xFF, dtype=unsigned_dtype)
+        mask = op.constant(0xFF, dtype=unsigned_dtype)
     elif dtype.bitwidth == 16:
         unsigned_dtype = ir.DataType.UINT16
         signed_dtype = ir.DataType.INT16
-        mask = builder.constant(0xFFFF, dtype=unsigned_dtype)
+        mask = op.constant(0xFFFF, dtype=unsigned_dtype)
     elif dtype.bitwidth == 32:
         unsigned_dtype = ir.DataType.UINT32
         signed_dtype = ir.DataType.INT32
-        mask = builder.constant(0xFFFFFFFF, dtype=unsigned_dtype)
+        mask = op.constant(0xFFFFFFFF, dtype=unsigned_dtype)
     elif dtype.bitwidth == 64:
         unsigned_dtype = ir.DataType.UINT64
         signed_dtype = ir.DataType.INT64
-        mask = builder.constant(
+        mask = op.constant(
             0xFFFFFFFFFFFFFFFF, dtype=unsigned_dtype
         )  # 0xFFFFFFFFFFFFFFFF
     else:
@@ -478,16 +483,6 @@ def aten_bitwise_right_shift(
     # Choose the shifted value based on the sign bit
     negative_result = op.Cast(negative_shifted, to=signed_dtype)
     positive_result = op.Cast(shifted, to=signed_dtype)
-    if signed_dtype == ir.DataType.INT16:
-        # Sign-extend before selection: ORT has no int16 Where kernel.
-        return op.Cast(
-            op.Where(
-                negative,
-                op.Cast(negative_result, to=ir.DataType.INT32),
-                op.Cast(positive_result, to=ir.DataType.INT32),
-            ),
-            to=signed_dtype,
-        )
     return op.Where(negative, negative_result, positive_result)
 
 
@@ -557,13 +552,15 @@ def aten_bitwise_xor_scalar_tensor(
 def aten_ceil(op: TranslationContext, self: ir.Value) -> ir.Value:
     """ceil(Tensor self) -> Tensor"""
 
+    if common_ops.require_dtype(op, self).is_integer():
+        return op.Identity(self)
     return op.Ceil(self)
 
 
 @onnx_impl(math.ceil)
 def python_math_ceil(op: TranslationContext, self: ir.Value) -> ir.Value:
     """ceil(Tensor self) -> Tensor"""
-    ceil = op.Ceil(self)
+    ceil = aten_ceil(op, self)
     return op.Cast(ceil, to=ir.DataType.INT64)
 
 
@@ -584,10 +581,10 @@ def aten_clamp(
         return op.Identity(self)
 
     if min_tensor is not None:
-        min_tensor = op.CastLike(min_tensor, self)
+        min_tensor = op.cast_like(min_tensor, self)
 
     if max_tensor is not None:
-        max_tensor = op.CastLike(max_tensor, self)
+        max_tensor = op.cast_like(max_tensor, self)
 
     return op.Clip(self, min_tensor, max_tensor)
 
@@ -616,11 +613,11 @@ def aten_clamp_tensor(
     # sets all elements in input to the value of max.
     # So this order is important.
     if min is not None:
-        min_clamp = op.CastLike(min, self)
+        min_clamp = op.cast_like(min, self)
         clamped = op.Max(clamped, min_clamp)
 
     if max is not None:
-        max_clamp = op.CastLike(max, self)
+        max_clamp = op.cast_like(max, self)
         clamped = op.Min(clamped, max_clamp)
 
     return clamped
@@ -632,7 +629,7 @@ def aten_clamp_max(op: TranslationContext, self: ir.Value, max_: float) -> ir.Va
     self, max__tensor = _promotion.promote(op, self, max_)
 
     # This implementation does not intend to handle when self is an empty tensor
-    max__tensor = op.CastLike(max__tensor, self)
+    max__tensor = op.cast_like(max__tensor, self)
     return op.Clip(self, None, max__tensor)
 
 
@@ -646,7 +643,7 @@ def aten_clamp_max_tensor(
     # This implementation does not intend to handle when self is an empty tensor
     max_rank = len(common_ops.require_shape(op, max_))
     if max_rank == 0:
-        max_ = op.CastLike(max_, self)
+        max_ = op.cast_like(max_, self)
         result = op.Clip(self, None, max_)
     else:
         result = op.Min(self, max_)
@@ -660,7 +657,7 @@ def aten_clamp_min(op: TranslationContext, self: ir.Value, min_: float) -> ir.Va
     self, min__tensor = _promotion.promote(op, self, min_)
 
     # This implementation does not intend to handle when self is an empty tensor
-    min__tensor = op.CastLike(min__tensor, self)
+    min__tensor = op.cast_like(min__tensor, self)
     return op.Clip(self, min__tensor, None)
 
 
@@ -674,7 +671,7 @@ def aten_clamp_min_tensor(
     # This implementation does not intend to handle when self is an empty tensor
     min_rank = len(common_ops.require_shape(op, min_))
     if min_rank == 0:
-        min_ = op.CastLike(min_, self)
+        min_ = op.cast_like(min_, self)
         result = op.Clip(self, min_, None)
     else:
         result = op.Max(self, min_)
@@ -711,11 +708,10 @@ def aten_conj(op: TranslationContext, self: ir.Value) -> ir.Value:
 
 
 def _complex_conjugate(op: TranslationContext, self: ir.Value) -> ir.Value:
-    builder = op.builder
-    zero = builder.constant([0], dtype=ir.DataType.INT64)
-    one = builder.constant([1], dtype=ir.DataType.INT64)
-    two = builder.constant([2], dtype=ir.DataType.INT64)
-    neg_1 = builder.constant([-1], dtype=ir.DataType.INT64)
+    zero = op.constant([0], dtype=ir.DataType.INT64)
+    one = op.constant([1], dtype=ir.DataType.INT64)
+    two = op.constant([2], dtype=ir.DataType.INT64)
+    neg_1 = op.constant([-1], dtype=ir.DataType.INT64)
     # The last dimension is the real and imaginary parts
 
     real = op.Slice(self, zero, one, neg_1)
@@ -755,7 +751,7 @@ def aten_cos(op: TranslationContext, self: ir.Value) -> ir.Value:
     """cos(Tensor self) -> Tensor"""
     (self,) = _promotion.promote(op, self, kind="INT_TO_FLOAT")
 
-    return op.Cos(self)
+    return _floating_unary(op, "Cos", self)
 
 
 @onnx_impl(aten.cosh.default)
@@ -771,7 +767,7 @@ def aten_deg2rad(op: TranslationContext, self: ir.Value) -> ir.Value:
     """deg2rad(Tensor self) -> Tensor"""
     (self,) = _promotion.promote(op, self, kind="INT_TO_FLOAT")
 
-    return op.Mul(self, op.CastLike(math.pi / 180.0, self))
+    return op.Mul(self, op.cast_like(math.pi / 180.0, self))
 
 
 @onnx_impl(
@@ -865,26 +861,14 @@ def aten_div_mode(
         )
 
     if common_ops.require_dtype(op, self).is_integer():
-        quotient = op.Div(
-            op.Cast(self, to=ir.DataType.FLOAT),
-            op.Cast(other, to=ir.DataType.FLOAT),
-        )
-
-        if rounding_mode == "trunc":
-            # Rounds the results of the division towards zero.
-            # Equivalent to C-style integer division
-            result = aten_trunc(op, quotient)
-            return op.CastLike(result, self)
         if rounding_mode == "floor":
-            result = op.Floor(quotient)
-            return op.CastLike(result, self)
-
-        if rounding_mode is not None:
-            raise ValueError(
-                "Expected rounding_mode=None after handling trunc and floor."
-            )
-        # When rounding_mode is None, the return type is float32
-        return quotient
+            return aten_floor_divide(op, self, other)
+        # ONNX integer Div truncates toward zero without losing int64 bits.
+        if rounding_mode == "trunc":
+            return op.Div(self, other)
+        return op.Div(
+            op.Cast(self, to=ir.DataType.FLOAT), op.Cast(other, to=ir.DataType.FLOAT)
+        )
 
     # Float inputs
 
@@ -921,10 +905,8 @@ def aten_exp(op: TranslationContext, self: ir.Value) -> ir.Value:
 def aten_exp2(op: TranslationContext, self: ir.Value) -> ir.Value:
     """exp2(Tensor self) -> Tensor"""
     (self,) = _promotion.promote(op, self, kind="INT_TO_FLOAT")
-    builder = op.builder
 
-    two = builder.constant(2, dtype=ir.DataType.INT64)
-    two = op.CastLike(two, self)
+    two = op.cast_like(2, self)
     return op.Pow(two, self)
 
 
@@ -932,13 +914,15 @@ def aten_exp2(op: TranslationContext, self: ir.Value) -> ir.Value:
 def aten_floor(op: TranslationContext, self: ir.Value) -> ir.Value:
     """floor(Tensor self) -> Tensor"""
 
+    if common_ops.require_dtype(op, self).is_integer():
+        return op.Identity(self)
     return op.Floor(self)
 
 
 @onnx_impl(math.floor)
 def python_math_floor(op: TranslationContext, self: ir.Value) -> ir.Value:
     """floor(Tensor self) -> Tensor"""
-    floor = op.Floor(self)
+    floor = aten_floor(op, self)
     return op.Cast(floor, to=ir.DataType.INT64)
 
 
@@ -983,9 +967,7 @@ def aten_floor_divide(
 def operator_floordiv(
     op: TranslationContext, self: ir.Value, other: ir.Value
 ) -> ir.Value:
-    # We implement floor_divide only for positive inputs (using integer division)
-    # because that is the usual intended case and is the most efficient.
-    return op.Div(self, other)
+    return aten_floor_divide(op, self, other)
 
 
 @onnx_impl((aten.fmod.Tensor, aten.fmod.Scalar))
@@ -1068,7 +1050,6 @@ def aten_isclose(
     equal_nan: bool = False,
 ) -> ir.Value:
     """isclose(Tensor self, Tensor other, float rtol=1e-05, float atol=1e-08, bool equal_nan=False) -> Tensor"""
-    builder = op.builder
 
     # torch builds isclose out of three terms in aten/src/ATen/native/TensorCompare.cpp:
     # exact equality, NaN against NaN when equal_nan is set, and the tolerance band
@@ -1078,9 +1059,9 @@ def aten_isclose(
     # |self - other| <= atol + rtol x |other|
     actual_error = op.Abs(op.Sub(self, other))
     allowed_error = op.Add(
-        op.CastLike(atol, other),
+        op.cast_like(atol, other),
         op.Mul(
-            op.CastLike(rtol, other),
+            op.cast_like(rtol, other),
             op.Abs(other),
         ),
     )
@@ -1094,7 +1075,7 @@ def aten_isclose(
         # false, which leaves the equality term above as the only way an infinity is
         # reported close. On finite values the sign of the difference and the direct
         # comparison agree exactly, so the band is unchanged.
-        zero = builder.constant(0, dtype=common_ops.require_dtype(op, self))
+        zero = op.constant(0, dtype=common_ops.require_dtype(op, self))
         within_tolerance = op.LessOrEqual(op.Sub(actual_error, allowed_error), zero)
         if equal_nan:
             result = op.Or(
@@ -1188,7 +1169,7 @@ def aten_lerp(
     """lerp.Tensor(Tensor self, Tensor end, Tensor weight) -> Tensor"""
     self, end, weight = _promotion.promote(op, self, end, weight)
 
-    weight = op.CastLike(weight, self)
+    weight = op.cast_like(weight, self)
     diff = op.Sub(end, self)
     return op.Where(
         op.Less(weight, 0.5),
@@ -1212,11 +1193,10 @@ def aten_log(op: TranslationContext, self: ir.Value) -> ir.Value:
 def aten_log10(op: TranslationContext, self: ir.Value) -> ir.Value:
     """log10(Tensor self) -> Tensor"""
     (self,) = _promotion.promote(op, self, kind="INT_TO_FLOAT")
-    builder = op.builder
 
     return op.Div(
         op.Log(self),
-        builder.constant(math.log(10.0), dtype=common_ops.require_dtype(op, self)),
+        op.constant(math.log(10.0), dtype=common_ops.require_dtype(op, self)),
     )
 
 
@@ -1232,11 +1212,10 @@ def aten_log1p(op: TranslationContext, self: ir.Value) -> ir.Value:
 def aten_log2(op: TranslationContext, self: ir.Value) -> ir.Value:
     """log2(Tensor self) -> Tensor"""
     (self,) = _promotion.promote(op, self, kind="INT_TO_FLOAT")
-    builder = op.builder
 
     return op.Div(
         op.Log(self),
-        builder.constant(math.log(2.0), dtype=common_ops.require_dtype(op, self)),
+        op.constant(math.log(2.0), dtype=common_ops.require_dtype(op, self)),
     )
 
 
@@ -1256,7 +1235,7 @@ def aten_logaddexp2(
 ) -> ir.Value:
     """logaddexp2(Tensor self, Tensor other) -> Tensor"""
     self, other = _promotion.promote(op, self, other)
-    two = op.CastLike(2.0, self)
+    two = op.cast_like(2.0, self)
     summation = op.Add(op.Pow(two, self), op.Pow(two, other))
 
     return op.Div(op.Log(summation), op.Log(two))
@@ -1337,14 +1316,13 @@ def aten_logit(
 ) -> ir.Value:
     """logit(Tensor self, float? eps=None) -> Tensor"""
     (self,) = _promotion.promote(op, self, kind="INT_TO_FLOAT")
-    builder = op.builder
-    one = builder.constant(1, dtype=common_ops.require_dtype(op, self))
+    one = op.constant(1, dtype=common_ops.require_dtype(op, self))
 
     if eps is None:
         return op.Log(op.Div(self, op.Sub(one, self)))
 
-    one_minus_eps = builder.constant(1 - eps, dtype=common_ops.require_dtype(op, self))
-    eps_tensor = builder.constant(eps, dtype=common_ops.require_dtype(op, self))
+    one_minus_eps = op.constant(1 - eps, dtype=common_ops.require_dtype(op, self))
+    eps_tensor = op.constant(eps, dtype=common_ops.require_dtype(op, self))
 
     # Logit's lower-bound branch takes precedence even when eps > 0.5.
     upper_clamped = op.Where(
@@ -1467,6 +1445,10 @@ def aten_ne(op: TranslationContext, self: ir.Value, other: ir.Value) -> ir.Value
 def aten_neg(op: TranslationContext, self: ir.Value) -> ir.Value:
     """neg(Tensor self) -> Tensor"""
 
+    if common_ops.require_dtype(op, self) == ir.DataType.UINT8:
+        return op.Cast(
+            op.Neg(op.Cast(self, to=ir.DataType.INT32)), to=ir.DataType.UINT8
+        )
     return op.Neg(self)
 
 
@@ -1522,7 +1504,7 @@ def aten_rad2deg(op: TranslationContext, self: ir.Value) -> ir.Value:
     """rad2deg(Tensor self) -> Tensor"""
     (self,) = _promotion.promote(op, self, kind="INT_TO_FLOAT")
 
-    return op.Mul(self, op.CastLike(180.0 / math.pi, self))
+    return op.Mul(self, op.cast_like(180.0 / math.pi, self))
 
 
 @onnx_impl(aten.reciprocal.default)
@@ -1613,7 +1595,7 @@ def aten_round(op: TranslationContext, self: ir.Value) -> ir.Value:
 
     if common_ops.require_dtype(op, self).is_integer():
         return op.Identity(self)
-    return op.Round(self)
+    return _floating_unary(op, "Round", self)
 
 
 @onnx_impl(aten.round.decimals)
@@ -1623,8 +1605,8 @@ def aten_round_decimals(
     """round.decimals(Tensor self, *, int decimals) -> Tensor"""
 
     # Scale the input by 10^decimals, round it, and scale it back.
-    ten = op.CastLike(10.0, self)
-    scale = op.Pow(ten, op.CastLike(decimals, self))
+    ten = op.cast_like(10.0, self)
+    scale = op.Pow(ten, op.cast_like(decimals, self))
     self_scaled = op.Mul(self, scale)
     rounded = op.Round(self_scaled)
     return op.Div(rounded, scale)
@@ -1648,12 +1630,11 @@ def aten_scalar_tensor(
     pin_memory: bool = False,
 ) -> ir.Value:
     """scalar_tensor(Scalar s, *, ScalarType? dtype=None, Layout? layout=None, Device? device=None, bool? pin_memory=None) -> Tensor"""
-    builder = op.builder
     if dtype == -1:
         dtype = ir.DataType.FLOAT
 
     if isinstance(s, float) and dtype in (ir.DataType.DOUBLE, ir.DataType.COMPLEX128):
-        s = builder.constant(s, dtype=ir.DataType.DOUBLE)
+        s = op.constant(s, dtype=ir.DataType.DOUBLE)
     if not isinstance(s, ir.Value):
         real_dtype = ir.DataType(dtype)
         if real_dtype in (ir.DataType.COMPLEX64, ir.DataType.COMPLEX128):
@@ -1662,7 +1643,7 @@ def aten_scalar_tensor(
                 if real_dtype == ir.DataType.COMPLEX64
                 else ir.DataType.DOUBLE
             )
-        s = builder.constant(s, dtype=real_dtype)
+        s = op.constant(s, dtype=real_dtype)
     return common_ops.cast_to(op, s, dtype=dtype)
 
 
@@ -1709,7 +1690,7 @@ def aten_sin(op: TranslationContext, self: ir.Value) -> ir.Value:
     """sin(Tensor self) -> Tensor"""
     (self,) = _promotion.promote(op, self, kind="INT_TO_FLOAT")
 
-    return op.Sin(self)
+    return _floating_unary(op, "Sin", self)
 
 
 @onnx_impl(aten.sinh.default)
@@ -1735,8 +1716,7 @@ def aten_sub(
     """sub.Tensor(Tensor self, Tensor other, *, Scalar alpha=1) -> Tensor"""
     self, other = _promotion.promote(op, self, other)
     if alpha != 1.0:
-        alpha = op.CastLike(alpha, other)
-        other = op.Mul(other, alpha)
+        other = op.Mul(other, op.cast_like(alpha, other))
     return op.Sub(self, other)
 
 
@@ -1771,7 +1751,7 @@ def aten_tan(op: TranslationContext, self: ir.Value) -> ir.Value:
     """tan(Tensor self) -> Tensor"""
     (self,) = _promotion.promote(op, self, kind="INT_TO_FLOAT")
 
-    return op.Tan(self)
+    return _floating_unary(op, "Tan", self)
 
 
 @onnx_impl(aten.tanh.default)
@@ -1785,11 +1765,9 @@ def aten_tanh(op: TranslationContext, self: ir.Value) -> ir.Value:
 @onnx_impl(aten.trunc.default)
 def aten_trunc(op: TranslationContext, self: ir.Value) -> ir.Value:
     """trunc(Tensor self) -> Tensor"""
-    # Reference https://github.com/onnx/onnx/issues/4588#issuecomment-2658170591
-    return op.Mul(
-        op.Floor(op.Abs(self)),
-        op.Sign(self),
-    )
+    if common_ops.require_dtype(op, self).is_integer():
+        return op.Identity(self)
+    return op.Mul(op.Floor(op.Abs(self)), op.Sign(self))
 
 
 @onnx_impl(math.trunc)
@@ -1804,7 +1782,7 @@ def python_math_trunc(op: TranslationContext, self: ir.Value) -> ir.Value:
 def aten_type_as(op: TranslationContext, self: ir.Value, other: ir.Value) -> ir.Value:
     """type_as(Tensor self, Tensor other) -> Tensor"""
 
-    return op.CastLike(self, other)
+    return op.cast_like(self, other)
 
 
 _INT64_MAX = 9223372036854775807
@@ -1843,7 +1821,6 @@ def aten_all_dim(
     op: TranslationContext, self: ir.Value, dim: int, keepdim: bool = False
 ) -> ir.Value:
     """all.dim(Tensor self, int dim, bool keepdim=False) -> Tensor"""
-    builder = op.builder
     if len(common_ops.require_shape(op, self)) == 0:
         return _promotion.boolean_reduction(
             op, op.Cast(self, to=ir.DataType.BOOL), self
@@ -1851,7 +1828,7 @@ def aten_all_dim(
 
     self_bool = op.Cast(self, to=ir.DataType.BOOL)
     self_int = op.Cast(self_bool, to=ir.DataType.INT64)
-    dims = op.Reshape(dim, builder.constant([-1], dtype=ir.DataType.INT64))
+    dims = op.Reshape(dim, op.constant([-1], dtype=ir.DataType.INT64))
     all_true = op.ReduceMin(self_int, dims, keepdims=keepdim)
     return _promotion.boolean_reduction(
         op, op.Cast(all_true, to=ir.DataType.BOOL), self
@@ -1952,7 +1929,6 @@ def aten_any_dim(
     op: TranslationContext, self: ir.Value, dim: int, keepdim: bool = False
 ) -> ir.Value:
     """any.dim(Tensor self, int dim, bool keepdim=False) -> Tensor"""
-    builder = op.builder
     if len(common_ops.require_shape(op, self)) == 0:
         return _promotion.boolean_reduction(
             op, op.Cast(self, to=ir.DataType.BOOL), self
@@ -1962,7 +1938,7 @@ def aten_any_dim(
     # op.ReduceMax() in the next step cannot process BOOL inputs, so convert to INT64
     self_int = op.Cast(self_bool, to=ir.DataType.INT64)
     # Change dim from int to INT64[1]
-    dims = op.Reshape(dim, builder.constant([-1], dtype=ir.DataType.INT64))
+    dims = op.Reshape(dim, op.constant([-1], dtype=ir.DataType.INT64))
     any_true = op.ReduceMax(self_int, dims, keepdims=keepdim)
     return _promotion.boolean_reduction(op, op.Greater(any_true, 0), self)
 
@@ -2023,15 +1999,12 @@ def _aten_argmax(
     op: TranslationContext, self: ir.Value, keepdim: bool = False
 ) -> ir.Value:
     """argmax(Tensor self, int? dim=None, bool keepdim=False) -> Tensor"""
-    builder = op.builder
 
     rank = len(common_ops.require_shape(op, self))
-    self = op.Reshape(self, builder.constant([-1], dtype=ir.DataType.INT64))
+    self = op.Reshape(self, op.constant([-1], dtype=ir.DataType.INT64))
     result = op.ArgMax(self, keepdims=False)
     if keepdim:
-        result = op.Reshape(
-            result, builder.constant([1] * rank, dtype=ir.DataType.INT64)
-        )
+        result = op.Reshape(result, op.constant([1] * rank, dtype=ir.DataType.INT64))
 
     return result
 
@@ -2040,11 +2013,10 @@ def _aten_argmax_dim(
     op: TranslationContext, self: ir.Value, dim: int, keepdim: bool = False
 ) -> ir.Value:
     """argmax(Tensor self, int? dim=None, bool keepdim=False) -> Tensor"""
-    builder = op.builder
 
     self_is_scaler = len(common_ops.require_shape(op, self)) == 0
     if self_is_scaler:
-        self = op.Reshape(self, builder.constant([-1], dtype=ir.DataType.INT64))
+        self = op.Reshape(self, op.constant([-1], dtype=ir.DataType.INT64))
 
     result = op.ArgMax(self, axis=dim, keepdims=keepdim)
     if self_is_scaler:
@@ -2073,15 +2045,12 @@ def _aten_argmin(
     op: TranslationContext, self: ir.Value, keepdim: bool = False
 ) -> ir.Value:
     """argmin(Tensor self, int? dim=None, bool keepdim=False) -> Tensor"""
-    builder = op.builder
 
     rank = len(common_ops.require_shape(op, self))
-    self = op.Reshape(self, builder.constant([-1], dtype=ir.DataType.INT64))
+    self = op.Reshape(self, op.constant([-1], dtype=ir.DataType.INT64))
     result = op.ArgMin(self, keepdims=False)
     if keepdim:
-        result = op.Reshape(
-            result, builder.constant([1] * rank, dtype=ir.DataType.INT64)
-        )
+        result = op.Reshape(result, op.constant([1] * rank, dtype=ir.DataType.INT64))
 
     return result
 
@@ -2090,11 +2059,10 @@ def _aten_argmin_dim(
     op: TranslationContext, self: ir.Value, dim: int, keepdim: bool = False
 ) -> ir.Value:
     """argmin(Tensor self, int? dim=None, bool keepdim=False) -> Tensor"""
-    builder = op.builder
 
     self_is_scaler = len(common_ops.require_shape(op, self)) == 0
     if self_is_scaler:
-        self = op.Reshape(self, builder.constant([-1], dtype=ir.DataType.INT64))
+        self = op.Reshape(self, op.constant([-1], dtype=ir.DataType.INT64))
 
     result = op.ArgMin(self, axis=dim, keepdims=keepdim)
     if self_is_scaler:
@@ -2106,33 +2074,30 @@ def _aten_argmin_dim(
 @onnx_impl(aten.atleast_1d.default)
 def aten_atleast_1d(op: TranslationContext, self: ir.Value) -> ir.Value:
     """atleast_1d(Tensor self) -> Tensor"""
-    builder = op.builder
 
     if len(common_ops.require_shape(op, self)) == 0:
-        self = op.Reshape(self, builder.constant([1], dtype=ir.DataType.INT64))
+        self = op.Reshape(self, op.constant([1], dtype=ir.DataType.INT64))
     return op.Identity(self)
 
 
 @onnx_impl(aten.atleast_2d.default)
 def aten_atleast_2d(op: TranslationContext, self: ir.Value) -> ir.Value:
     """atleast_2d(Tensor self) -> Tensor"""
-    builder = op.builder
 
     if len(common_ops.require_shape(op, self)) <= 1:
-        self = op.Reshape(self, builder.constant([1, -1], dtype=ir.DataType.INT64))
+        self = op.Reshape(self, op.constant([1, -1], dtype=ir.DataType.INT64))
     return op.Identity(self)
 
 
 @onnx_impl(aten.atleast_3d.default)
 def aten_atleast_3d(op: TranslationContext, self: ir.Value) -> ir.Value:
     """atleast_3d(Tensor self) -> Tensor"""
-    builder = op.builder
 
     rank = len(common_ops.require_shape(op, self))
     if rank <= 1:
-        self = op.Reshape(self, builder.constant([1, -1, 1], dtype=ir.DataType.INT64))
+        self = op.Reshape(self, op.constant([1, -1, 1], dtype=ir.DataType.INT64))
     elif rank == 2:
-        self = op.Unsqueeze(self, builder.constant([-1], dtype=ir.DataType.INT64))
+        self = op.Unsqueeze(self, op.constant([-1], dtype=ir.DataType.INT64))
     return op.Identity(self)
 
 
@@ -2241,7 +2206,6 @@ def aten_flatten(
     op: TranslationContext, self: ir.Value, start_dim: int = 0, end_dim: int = -1
 ) -> ir.Value:
     """flatten.using_ints(Tensor(a) self, int start_dim=0, int end_dim=-1) -> Tensor(a)"""
-    builder = op.builder
     dim = len(common_ops.require_shape(op, self))
     if dim == 0:
         return op.Reshape(self, [1])
@@ -2263,21 +2227,21 @@ def aten_flatten(
     input_size = op.Shape(self)
     dim_head = op.Slice(
         input_size,
-        builder.constant([0], dtype=ir.DataType.INT64),
-        builder.constant([start_dim], dtype=ir.DataType.INT64),
-        builder.constant([0], dtype=ir.DataType.INT64),
+        op.constant([0], dtype=ir.DataType.INT64),
+        op.constant([start_dim], dtype=ir.DataType.INT64),
+        op.constant([0], dtype=ir.DataType.INT64),
     )
-    final_dims = [dim_head, builder.constant([-1], dtype=ir.DataType.INT64)]
+    final_dims = [dim_head, op.constant([-1], dtype=ir.DataType.INT64)]
     if end_dim < dim - 1:
         dim_tail = op.Slice(
             input_size,
-            builder.constant([end_dim + 1], dtype=ir.DataType.INT64),
-            builder.constant([dim], dtype=ir.DataType.INT64),
-            builder.constant([0], dtype=ir.DataType.INT64),
+            op.constant([end_dim + 1], dtype=ir.DataType.INT64),
+            op.constant([dim], dtype=ir.DataType.INT64),
+            op.constant([0], dtype=ir.DataType.INT64),
         )
         final_dims = [
             dim_head,
-            builder.constant([-1], dtype=ir.DataType.INT64),
+            op.constant([-1], dtype=ir.DataType.INT64),
             dim_tail,
         ]
 
@@ -2288,21 +2252,20 @@ def aten_flatten(
 @onnx_impl(aten.flip.default)
 def aten_flip(op: TranslationContext, self: ir.Value, dims: Sequence[int]) -> ir.Value:
     """flip(Tensor self, int[] dims) -> Tensor"""
-    builder = op.builder
 
     if not dims:
         # Nothing to flip
         return op.Identity(self)
 
     rank = len(dims)
-    starts = builder.constant(
+    starts = op.constant(
         [-1] * rank, dtype=ir.DataType.INT64
     )  # something like [-1, -1, -1]
     steps = starts  # something like [-1, -1, -1]
-    ends = builder.constant(
+    ends = op.constant(
         [_INT64_MIN] * rank, dtype=ir.DataType.INT64
     )  # something like [-xxx, -xxx, -xxx]
-    axes = builder.constant(dims, dtype=ir.DataType.INT64)
+    axes = op.constant(dims, dtype=ir.DataType.INT64)
     return op.Slice(self, starts, ends, axes, steps)
 
 
@@ -2551,14 +2514,13 @@ def aten_index_select(
     op: TranslationContext, self: ir.Value, dim: int, index: ir.Value
 ) -> ir.Value:
     """index_select(Tensor self, int dim, Tensor index) -> Tensor"""
-    builder = op.builder
 
     self_is_scalar = len(common_ops.require_shape(op, self)) == 0
     if self_is_scalar:
-        self = op.Reshape(self, builder.constant([-1], dtype=ir.DataType.INT64))
+        self = op.Reshape(self, op.constant([-1], dtype=ir.DataType.INT64))
 
     # Index may be a scalar. Reshape it to a rank 1 tensor.
-    index = op.Reshape(index, builder.constant([-1], dtype=ir.DataType.INT64))
+    index = op.Reshape(index, op.constant([-1], dtype=ir.DataType.INT64))
     index = op.Cast(index, to=ir.DataType.INT64)
     result = op.Gather(self, index, axis=dim)
 
@@ -2622,7 +2584,19 @@ def aten_masked_fill(
     """masked_fill.Tensor(Tensor self, Tensor mask, Tensor value) -> Tensor"""
     # NOTE: Do not attempt to cast `mask` to BOOL because mask should not take any other types.
     # `mask` coming in as other types is often an error and should fail the model.
-    value_cast = op.CastLike(value, self)
+    if self.dtype == ir.DataType.BOOL:
+        if isinstance(value, bool | int | float):
+            return op.Or(self, mask) if bool(value) else op.And(self, op.Not(mask))
+        if value.const_value is not None and value.const_value.size == 1:
+            return (
+                op.Or(self, mask)
+                if bool(value.const_value.numpy().item())
+                else op.And(self, op.Not(mask))
+            )
+        return op.Or(
+            op.And(self, op.Not(mask)), op.And(mask, op.cast_like(value, self))
+        )
+    value_cast = op.cast_like(value, self)
     return op.Where(mask, value_cast, self)
 
 
@@ -2631,7 +2605,6 @@ def aten_masked_scatter(
     op: TranslationContext, self: ir.Value, mask: ir.Value, source: ir.Value
 ) -> ir.Value:
     """masked_scatter(Tensor self, Tensor mask, Tensor source) -> Tensor"""
-    builder = op.builder
 
     # Broadcast self and mask to their common shape so NonZero enumerates every
     # masked element. The previous rank-only check missed same-rank broadcasting
@@ -2639,22 +2612,20 @@ def aten_masked_scatter(
     # subset of masked positions were scattered (pytorch/pytorch#186146).
     self = op.Expand(self, op.Shape(mask))
     mask = op.Expand(mask, op.Shape(self))
-    index = op.Transpose(op.NonZero(mask), perm=[1, 0])
-
-    # NOTE: source can have more elements than needed.
-    # It could also have arbitrary shape.
-    # This is not supported by ONNX::ScatterND, so we need to flatten and slice source tensor.
-    source = op.Reshape(source, builder.constant([-1], dtype=ir.DataType.INT64))
-    axes = builder.constant([0], dtype=ir.DataType.INT64)
-    starts = builder.constant([0], dtype=ir.DataType.INT64)
-    ends = op.Gather(
-        op.Shape(index),
-        builder.constant([0], dtype=ir.DataType.INT64),
-        axis=0,
-    )
-    source = op.Slice(source, starts, ends, axes)
-
-    return op.ScatterND(self, index, source)
+    flat_mask = op.Reshape(mask, [-1])
+    positions = op.CumSum(op.Cast(flat_mask, to=ir.DataType.INT64), 0)
+    positions = op.Where(flat_mask, positions, op.constant(0, dtype=ir.DataType.INT64))
+    # Prefix the sentinel and use one-based selected indices. False positions
+    # safely gather zero even for an empty source; an insufficient source still
+    # produces out-of-bounds indices rather than silently selecting the sentinel.
+    # Only a prefix of at most self.numel() is read/copied, even for a huge source.
+    flat_source = op.Reshape(source, [-1])
+    prefix_end = op.Min(op.Shape(flat_source), op.Shape(flat_mask))
+    prefix = op.Slice(flat_source, [0], prefix_end, [0])
+    padded = op.Concat(op.Reshape(op.cast_like(0, source), [1]), prefix, axis=0)
+    gathered = op.Gather(padded, positions)
+    result = op.Where(flat_mask, gathered, op.Reshape(self, [-1]))
+    return op.Reshape(result, op.Shape(self), allowzero=1)
 
 
 @onnx_impl(aten.max.default)
@@ -2669,13 +2640,12 @@ def aten_max_dim(
     op: TranslationContext, self: ir.Value, dim: int, keepdim: bool = False
 ) -> tuple[ir.Value, ir.Value]:
     """max.dim(Tensor self, int dim, bool keepdim=False) -> (Tensor values, Tensor indices)"""
-    builder = op.builder
 
     if len(common_ops.require_shape(op, self)) == 0:
         result = self
-        indices = builder.constant(0, dtype=ir.DataType.INT64)
+        indices = op.constant(0, dtype=ir.DataType.INT64)
     else:
-        dims = op.Reshape(dim, builder.constant([-1], dtype=ir.DataType.INT64))
+        dims = op.Reshape(dim, op.constant([-1], dtype=ir.DataType.INT64))
         result = op.ReduceMax(self, dims, keepdims=keepdim)
         indices = op.ArgMax(self, axis=dim, keepdims=keepdim)
     return result, indices
@@ -2710,7 +2680,6 @@ def aten_mean_dim(
     dtype, result_dtype = _promotion.reduction_dtypes(
         op, self, dtype, integral_to_long=False
     )
-    builder = op.builder
     self_is_scalar = len(common_ops.require_shape(op, self)) == 0
     if dtype != -1 and dtype is not None:
         self = op.Cast(self, to=dtype)
@@ -2721,8 +2690,8 @@ def aten_mean_dim(
         result = op.ReduceMean(self, keepdims=keepdim)
     else:
         if not isinstance(dim, ir.Value):
-            dim = builder.constant(dim, dtype=ir.DataType.INT64)
-        dims = op.Reshape(dim, builder.constant([-1], dtype=ir.DataType.INT64))
+            dim = op.constant(dim, dtype=ir.DataType.INT64)
+        dims = op.Reshape(dim, op.constant([-1], dtype=ir.DataType.INT64))
         result = op.ReduceMean(self, dims, keepdims=keepdim)
 
     if dtype != -1 and dtype is not None:
@@ -2736,12 +2705,11 @@ def aten_mean_complex(
     op: TranslationContext, self: ir.Value, dtype: int = -1
 ) -> ir.Value:
     """mean(Tensor self, *, ScalarType? dtype=None) -> Tensor"""
-    builder = op.builder
     rank = len(common_ops.require_shape(op, self)) - 1
     if rank == 0:
         result = op.Identity(self)
     else:
-        dim = builder.constant(list(range(rank)), dtype=ir.DataType.INT64)
+        dim = op.constant(list(range(rank)), dtype=ir.DataType.INT64)
         result = op.ReduceMean(self, dim, keepdims=False)
 
     if dtype != -1 and dtype is not None:
@@ -2762,16 +2730,15 @@ def aten_mean_dim_complex(
     dtype: int = -1,
 ) -> ir.Value:
     """mean.dim(Tensor self, int[1]? dim, bool keepdim=False, *, ScalarType? dtype=None) -> Tensor"""
-    builder = op.builder
     rank = len(common_ops.require_shape(op, self)) - 1
     if rank == 0:
         result = op.Identity(self)
     else:
         if dim is None:
-            dims = builder.constant(list(range(rank)), dtype=ir.DataType.INT64)
+            dims = op.constant(list(range(rank)), dtype=ir.DataType.INT64)
         else:
             if not isinstance(dim, ir.Value):
-                dim = builder.constant(dim, dtype=ir.DataType.INT64)
+                dim = op.constant(dim, dtype=ir.DataType.INT64)
             dims = op.Reshape(dim, [-1])
             dims = op.Where(
                 op.Less(dims, 0),
@@ -2808,12 +2775,11 @@ def aten_min_dim(
     op: TranslationContext, self: ir.Value, dim: int, keepdim: bool = False
 ) -> tuple[ir.Value, ir.Value]:
     """min.dim(Tensor self, int dim, bool keepdim=False) -> (Tensor values, Tensor indices)"""
-    builder = op.builder
     if len(common_ops.require_shape(op, self)) == 0:
         result = self
-        indices = builder.constant(0, dtype=ir.DataType.INT64)
+        indices = op.constant(0, dtype=ir.DataType.INT64)
     else:
-        dims = op.Reshape(dim, builder.constant([-1], dtype=ir.DataType.INT64))
+        dims = op.Reshape(dim, op.constant([-1], dtype=ir.DataType.INT64))
         result = op.ReduceMin(self, dims, keepdims=keepdim)
         indices = op.ArgMin(self, axis=dim, keepdims=keepdim)
 
@@ -2829,11 +2795,10 @@ def aten_narrow(
     length: ir.Value,
 ) -> ir.Value:
     """narrow(Tensor(a) self, int dim, SymInt start, SymInt length) -> Tensor(a)"""
-    builder = op.builder
 
-    dim = op.Reshape(dim, builder.constant([-1], dtype=ir.DataType.INT64))
-    start = op.Reshape(start, builder.constant([-1], dtype=ir.DataType.INT64))
-    length = op.Reshape(length, builder.constant([-1], dtype=ir.DataType.INT64))
+    dim = op.Reshape(dim, op.constant([-1], dtype=ir.DataType.INT64))
+    start = op.Reshape(start, op.constant([-1], dtype=ir.DataType.INT64))
+    length = op.Reshape(length, op.constant([-1], dtype=ir.DataType.INT64))
 
     end = op.Add(start, length)
     return op.Slice(self, start, end, dim)
@@ -3038,7 +3003,7 @@ def aten_scatter_reduce(
     self_is_scalar = len(common_ops.require_shape(op, self)) == 0
     index_rank = max(len(common_ops.require_shape(op, index)), 1)
     if self_is_scalar:  # assert (index_rank == 0 and rank_src == 0)
-        neg_1 = builder.constant([-1], dtype=ir.DataType.INT64)
+        neg_1 = op.constant([-1], dtype=ir.DataType.INT64)
         self = op.Reshape(self, neg_1)
         index = op.Reshape(index, neg_1)
         src = op.Reshape(src, neg_1)
@@ -3060,8 +3025,8 @@ def aten_scatter_reduce(
         return op.Squeeze(result) if self_is_scalar else result
     if reduce == "mean":
         original = self
-        zero = builder.constant(0, dtype=dtype)
-        one = builder.constant(1, dtype=dtype)
+        zero = op.constant(0, dtype=dtype)
+        one = op.constant(1, dtype=dtype)
         zeros = op.ConstantOfShape(
             op.Shape(self),
             value=ir.tensor([0], dtype=dtype),
@@ -3084,7 +3049,7 @@ def aten_scatter_reduce(
                 op.Less(total, zero),
                 op.Not(op.Equal(remainder, zero)),
             )
-            mean = op.Sub(mean, op.CastLike(round_down, mean))
+            mean = op.Sub(mean, op.cast_like(round_down, mean))
         result = op.Where(op.Equal(counts, zero), original, mean)
         return op.Squeeze(result) if self_is_scalar else result
 
@@ -3196,29 +3161,28 @@ def aten_slice(
     step: ir.Value | None = None,
 ) -> ir.Value:
     """slice.Tensor(Tensor(a) self, int dim=0, SymInt? start=None, SymInt? end=None, SymInt step=1) -> Tensor(a)"""
-    builder = op.builder
 
     # TODO: using OptionalHasElement() to check start/end value
     if start is not None:
         start = op.Cast(start, to=ir.DataType.INT64)
-        start = op.Reshape(start, builder.constant([-1], dtype=ir.DataType.INT64))
+        start = op.Reshape(start, op.constant([-1], dtype=ir.DataType.INT64))
     else:
-        start = builder.constant([0], dtype=ir.DataType.INT64)
+        start = op.constant([0], dtype=ir.DataType.INT64)
 
     if end is not None:
         end = op.Cast(end, to=ir.DataType.INT64)
-        end = op.Reshape(end, builder.constant([-1], dtype=ir.DataType.INT64))
+        end = op.Reshape(end, op.constant([-1], dtype=ir.DataType.INT64))
     else:
-        end = builder.constant([_INT64_MAX], dtype=ir.DataType.INT64)
+        end = op.constant([_INT64_MAX], dtype=ir.DataType.INT64)
 
     dim = op.Cast(dim, to=ir.DataType.INT64)
-    dim = op.Reshape(dim, builder.constant([-1], dtype=ir.DataType.INT64))
+    dim = op.Reshape(dim, op.constant([-1], dtype=ir.DataType.INT64))
 
     if step is not None:
         step = op.Cast(step, to=ir.DataType.INT64)
-        step = op.Reshape(step, builder.constant([-1], dtype=ir.DataType.INT64))
+        step = op.Reshape(step, op.constant([-1], dtype=ir.DataType.INT64))
     else:
-        step = builder.constant([1], dtype=ir.DataType.INT64)
+        step = op.constant([1], dtype=ir.DataType.INT64)
 
     return op.Slice(self, start, end, dim, step)
 
@@ -3234,7 +3198,6 @@ def aten_slice_scatter(
     step: ir.Value | int = 1,
 ) -> ir.Value:
     """slice_scatter(Tensor self, Tensor src, int dim=0, SymInt? start=None, SymInt? end=None, SymInt step=1) -> Tensor"""
-    builder = op.builder
 
     # 'start' and 'end' are optional (aten schema: SymInt? start=None, SymInt? end=None).
     # When absent, default start to 0 and end to _INT64_MAX (a full slice), mirroring aten_slice.
@@ -3246,13 +3209,13 @@ def aten_slice_scatter(
     # For the example, the output of this step is Slice([0, ..., 7], 6, 64, 1) = [6, 7]
 
     # Scatter ND
-    zero = builder.constant([0], dtype=ir.DataType.INT64)
+    zero = op.constant([0], dtype=ir.DataType.INT64)
     self_shape = op.Shape(self)
     dim_shape = op.Gather(self_shape, dim, axis=0)
     index_base = op.Range(0, dim_shape, 1)
     start_index = zero if start is None else op.Unsqueeze(start, zero)
     end_index = (
-        builder.constant([_INT64_MAX], dtype=ir.DataType.INT64)
+        op.constant([_INT64_MAX], dtype=ir.DataType.INT64)
         if end is None
         else op.Unsqueeze(end, zero)
     )
@@ -3285,7 +3248,7 @@ def aten_slice_scatter(
     return output
 
 
-@onnx_impl(aten.sort.default)
+@onnx_impl((aten.sort.default, aten.sort.stable))
 def aten_sort(
     op: TranslationContext,
     self: ir.Value,
@@ -3294,15 +3257,22 @@ def aten_sort(
     stable: bool = False,
 ) -> tuple[ir.Value, ir.Value]:
     """sort(Tensor self, int dim=-1, bool descending=False, bool stable=False) -> (Tensor values, Tensor indices)"""
-    builder = op.builder
 
     self_is_scalar = len(common_ops.require_shape(op, self)) == 0
     if self_is_scalar:
-        return op.Identity(self), builder.constant(0, dtype=ir.DataType.INT64)
+        return op.Identity(self), op.constant(0, dtype=ir.DataType.INT64)
     shape = op.Shape(self)
     dim_size = op.Gather(shape, dim, axis=0)
-    dim_size = op.Reshape(dim_size, builder.constant([1], dtype=ir.DataType.INT64))
-    values, indices = op.TopK(self, dim_size, axis=dim, largest=descending, sorted=True)
+    dim_size = op.Reshape(dim_size, op.constant([1], dtype=ir.DataType.INT64))
+    # TopK excludes BOOL in every supported ONNX schema. Sorting 0/1 integers
+    # preserves Boolean order; indices remain INT64 and values regain BOOL.
+    boolean = common_ops.require_dtype(op, self) == ir.DataType.BOOL
+    sortable = op.Cast(self, to=ir.DataType.INT64) if boolean else self
+    values, indices = op.TopK(
+        sortable, dim_size, axis=dim, largest=descending, sorted=True
+    )
+    if boolean:
+        values = op.Cast(values, to=ir.DataType.BOOL)
     return values, indices
 
 
@@ -3315,9 +3285,27 @@ def aten_squeeze(op: TranslationContext, self: ir.Value) -> ir.Value:
 
 @onnx_impl(aten.squeeze.dim)
 def aten_squeeze_dim(op: TranslationContext, self: ir.Value, dim: int) -> ir.Value:
-    if len(common_ops.require_shape(op, self)) == 0:
+    shape = common_ops.require_shape(op, self)
+    if len(shape) == 0:
         return op.Identity(self)
-    return op.Squeeze(self, [dim])
+    axis = dim % len(shape)
+    size = shape[axis]
+    if isinstance(size, int):
+        return op.Squeeze(self, [dim]) if size == 1 else op.Identity(self)
+
+    # PyTorch leaves a nonunit dimension unchanged; ONNX Squeeze would reject it.
+    then_graph = ir.Graph([], [], nodes=[], name=f"squeeze_axis_{axis}")
+    then_op = TranslationContext(op.builder.subgraph(then_graph))
+    common_ops.finish_subgraph(then_op, then_graph, [then_op.Squeeze(self, [axis])])
+    else_graph = ir.Graph([], [], nodes=[], name=f"keep_axis_{axis}")
+    else_op = TranslationContext(op.builder.subgraph(else_graph))
+    common_ops.finish_subgraph(else_op, else_graph, [else_op.Identity(self)])
+    return op.builder.node(
+        "If",
+        [op.Equal(op.Gather(op.Shape(self), axis), 1)],
+        attributes={"then_branch": then_graph, "else_branch": else_graph},
+        output_types=[self.type],
+    )[0]
 
 
 @onnx_impl(aten.squeeze.dim, complex=True)
@@ -3359,12 +3347,11 @@ def aten_sum_complex(
     op: TranslationContext, self: ir.Value, dtype: int = -1
 ) -> ir.Value:
     """sum(Tensor self, *, ScalarType? dtype=None) -> Tensor"""
-    builder = op.builder
     if len(common_ops.require_shape(op, self)) == 1:
         result = op.Identity(self)
     else:
         rank = len(common_ops.require_shape(op, self)) - 1
-        dim = builder.constant(list(range(rank)), dtype=ir.DataType.INT64)
+        dim = op.constant(list(range(rank)), dtype=ir.DataType.INT64)
         result = op.ReduceSum(self, dim, keepdims=False)
     if dtype != -1 and dtype is not None:
         raise NotImplementedError(
@@ -3417,12 +3404,11 @@ def aten_sum_dim_IntList_complex(
     dtype: int = -1,
 ) -> ir.Value:
     """sum.dim_IntList(Tensor self, int[1]? dim, bool keepdim=False, *, ScalarType? dtype=None) -> Tensor"""
-    builder = op.builder
     if len(common_ops.require_shape(op, self)) == 1:
         result = op.Identity(self)
     elif dim is None or (isinstance(dim, Sequence) and len(dim) == 0):
         rank = len(common_ops.require_shape(op, self)) - 1
-        axes = builder.constant(list(range(rank)), dtype=ir.DataType.INT64)
+        axes = op.constant(list(range(rank)), dtype=ir.DataType.INT64)
         result = op.ReduceSum(self, axes, keepdims=keepdim)
     else:
         dims = [dim] if isinstance(dim, int) else dim
@@ -3446,10 +3432,9 @@ def aten_sym_storage_offset(
     op: TranslationContext, self: ir.Value, dim: int = 0
 ) -> ir.Value:
     """sym_storage_offset(Tensor self, int dim) -> SymInt"""
-    builder = op.builder
     # storage offset is not used in onnx world.
     # the output of this function is not used.
-    return builder.constant(0, dtype=ir.DataType.INT64)
+    return op.constant(0, dtype=ir.DataType.INT64)
 
 
 @onnx_impl(aten.t.default)
@@ -3544,7 +3529,6 @@ def aten_unflatten(
     op: TranslationContext, self: ir.Value, dim: int, sizes: Sequence[int | ir.Value]
 ) -> ir.Value:
     """unflatten(Tensor(a) self, int dim, SymInt[] sizes) -> Tensor(a)"""
-    builder = op.builder
 
     self_size = op.Shape(self)
 
@@ -3553,17 +3537,16 @@ def aten_unflatten(
     if dim < 0:
         dim = self_rank + dim
 
-    head_start_idx = builder.constant([0], dtype=ir.DataType.INT64)
-    head_end_idx = op.Reshape(dim, builder.constant([1], dtype=ir.DataType.INT64))
+    head_start_idx = op.constant([0], dtype=ir.DataType.INT64)
+    head_end_idx = op.Reshape(dim, op.constant([1], dtype=ir.DataType.INT64))
     head_part_rank = op.Slice(self_size, head_start_idx, head_end_idx)
 
-    tail_start_idx = op.Reshape(dim + 1, builder.constant([1], dtype=ir.DataType.INT64))
-    tail_end_idx = builder.constant([_INT64_MAX], dtype=ir.DataType.INT64)
+    tail_start_idx = op.Reshape(dim + 1, op.constant([1], dtype=ir.DataType.INT64))
+    tail_end_idx = op.constant([_INT64_MAX], dtype=ir.DataType.INT64)
     tail_part_rank = op.Slice(self_size, tail_start_idx, tail_end_idx)
 
     sizes = [
-        op.Reshape(size, builder.constant([1], dtype=ir.DataType.INT64))
-        for size in sizes
+        op.Reshape(size, op.constant([1], dtype=ir.DataType.INT64)) for size in sizes
     ]
 
     # corner case 1: head part is None
@@ -3582,7 +3565,6 @@ def aten_unfold(
     op: TranslationContext, self: ir.Value, dimension: int, size: int, step: int
 ) -> ir.Value:
     """unfold(Tensor(a) self, int dimension, int size, int step) -> Tensor(a)"""
-    builder = op.builder
 
     self_rank = len(common_ops.require_shape(op, self))
     if self_rank == 0:
@@ -3598,9 +3580,9 @@ def aten_unfold(
         dim_size = op.Squeeze(
             op.Gather(
                 input_shape,
-                builder.constant([dimension], dtype=ir.DataType.INT64),
+                op.constant([dimension], dtype=ir.DataType.INT64),
             ),
-            builder.constant([0], dtype=ir.DataType.INT64),
+            op.constant([0], dtype=ir.DataType.INT64),
         )
 
         # Create indices for each window
@@ -3746,7 +3728,6 @@ def aten_as_strided(
     storage_offset: ir.Value | int | None = None,
 ) -> ir.Value:
     """as_strided(Tensor(a) self, SymInt[] size, SymInt[] stride, SymInt? storage_offset=None) -> Tensor(a)"""
-    builder = op.builder
 
     # torch.as_strided produces a view of `self`'s underlying linear storage
     # with the requested `size` (the output shape) and `stride` (the step, in
@@ -3757,12 +3738,21 @@ def aten_as_strided(
     # and gather it with a tensor of those flat indices shaped like the output, we
     # reproduce the view as a single Gather. This avoids the hard-to-fold loop of
     # the previous implementation.
-    rank = len(size)
-    # ONNX exposes logical values, not backing storage. Flattening is correct only
-    # when logical row-major order matches storage order; non-contiguous views remain
-    # unsupported, as they were in the previous lowering.
-    self_flatten = op.Reshape(self, builder.constant([-1], dtype=ir.DataType.INT64))
+    # This read lowering assumes logical row-major order matches storage.
+    self_flatten = op.Reshape(self, [-1])
+    return op.Gather(
+        self_flatten, _as_strided_indices(op, size, stride, storage_offset)
+    )
 
+
+def _as_strided_indices(
+    op: TranslationContext,
+    size: Sequence[int | ir.Value],
+    stride: Sequence[int | ir.Value],
+    storage_offset: ir.Value | int | None,
+) -> ir.Value:
+    """Storage indices shared by strided reads and functional writes."""
+    rank = len(size)
     # A missing storage_offset means "start at the beginning of the storage".
     if storage_offset is None:
         storage_offset = 0
@@ -3800,8 +3790,8 @@ def aten_as_strided(
         # Build runtime indices when a SymInt is dynamic or a static index tensor
         # would exceed the optimizer's default folded-output size limit. The loop
         # is unrolled at trace time because rank is static, so no Loop/Scan is emitted.
-        zero = builder.constant(0, dtype=ir.DataType.INT64)
-        one = builder.constant(1, dtype=ir.DataType.INT64)
+        zero = op.constant(0, dtype=ir.DataType.INT64)
+        one = op.constant(1, dtype=ir.DataType.INT64)
         # `scalar_shape` reshapes a value to a 0-D scalar (shape []).
         scalar_shape = op.Constant(value=ir.tensor(np.array([], dtype=np.int64)))
         # Start the running index from storage_offset as an INT64 scalar; SymInt
@@ -3821,12 +3811,74 @@ def aten_as_strided(
             if unsqueeze_axes:
                 add_value = op.Unsqueeze(
                     add_value,
-                    builder.constant(unsqueeze_axes, dtype=ir.DataType.INT64),
+                    op.constant(unsqueeze_axes, dtype=ir.DataType.INT64),
                 )
             indices = op.Add(indices, add_value)
 
-    # `indices` now has shape `size`; gathering yields the strided view.
-    return op.Gather(self_flatten, indices)
+    return indices
+
+
+@onnx_impl((aten.as_strided_scatter.default, prims.as_strided_scatter.default))
+def aten_as_strided_scatter(
+    op: TranslationContext,
+    self: ir.Value,
+    src: ir.Value,
+    size: Sequence[int | ir.Value],
+    stride: Sequence[int | ir.Value],
+    storage_offset: ir.Value | int | None = None,
+) -> ir.Value:
+    """Functional strided writes into a dense base, without materializing storage holes."""
+    producer = self.producer()
+    node = self.meta.get("node")
+    if node is None and producer is not None:
+        node = producer.meta.get("node")
+    tensor = node.meta.get("val") if node is not None else None
+    permutation = None
+    base_offset = 0
+    if isinstance(tensor, torch.Tensor):
+        base_offset = tensor.storage_offset()
+        if not isinstance(base_offset, int):
+            raise NotImplementedError(
+                "as_strided_scatter requires a static base storage offset"
+            )
+        if not tensor.is_contiguous():
+            strides = tensor.stride()
+            if not all(isinstance(step, int) for step in strides):
+                raise NotImplementedError(
+                    "as_strided_scatter requires a known dense storage order"
+                )
+            permutation = sorted(
+                range(tensor.ndim), key=lambda axis: strides[axis], reverse=True
+            )
+            if not tensor.permute(permutation).is_contiguous():
+                raise NotImplementedError(
+                    "as_strided_scatter does not support base tensors with storage holes"
+                )
+    # ONNX tensors store logical values. A dense permutation makes flattening
+    # follow storage order; subtract the base offset because storage preceding
+    # the visible input is not part of its ONNX value.
+    storage = op.Transpose(self, perm=permutation) if permutation is not None else self
+    offset = base_offset if storage_offset is None else storage_offset
+    indices = _as_strided_indices(op, size, stride, offset)
+    if base_offset:
+        indices = op.Sub(indices, base_offset)
+    indices = op.Reshape(indices, [-1])
+    # A dense input may expose only a slice of its backing storage. Writes
+    # outside that visible interval do not affect the returned logical tensor;
+    # in particular, negative relative indices must not wrap as ONNX indices do.
+    visible = op.And(op.GreaterOrEqual(indices, 0), op.Less(indices, op.Size(storage)))
+    result = op.ScatterElements(
+        op.Reshape(storage, [-1]),
+        op.Compress(indices, visible, axis=0),
+        op.Compress(op.Reshape(src, [-1]), visible, axis=0),
+        axis=0,
+    )
+    result = op.Reshape(result, op.Shape(storage), allowzero=1)
+    if permutation is not None:
+        result = op.Transpose(
+            result, perm=[permutation.index(axis) for axis in range(len(permutation))]
+        )
+    return result
 
 
 @onnx_impl((aten.diagonal.default, aten.diagonal_copy.default))
@@ -3838,7 +3890,6 @@ def aten_diagonal(
     dim2: int = 1,
 ) -> ir.Value:
     """diagonal(Tensor(a) self, int offset=0, int dim1=0, int dim2=1) -> Tensor(a)"""
-    builder = op.builder
 
     is_bool = self.dtype == ir.DataType.BOOL
 
@@ -3862,7 +3913,7 @@ def aten_diagonal(
     # This is because computing diagonal sum is on dim2 after transpose by perm
     axes = [self_rank - 2]
 
-    neg_1 = builder.constant([-1], dtype=ir.DataType.INT64)
+    neg_1 = op.constant([-1], dtype=ir.DataType.INT64)
     dim1_size = op.Reshape(
         op.Gather(op.Shape(self), dim1),
         neg_1,
@@ -3884,7 +3935,7 @@ def aten_diagonal(
         self_int_t = op.Transpose(self_int, perm=perm)
         result = op.Mul(self_int_t, mask_int)
     else:
-        mask = op.CastLike(mask, self)
+        mask = op.cast_like(mask, self)
         self_t = op.Transpose(self, perm=perm)
         result = op.Mul(self_t, mask)
     result = op.ReduceSum(result, axes, keepdims=False)
@@ -3909,11 +3960,11 @@ def aten_diagonal(
     # 6       0           4       0
 
     # From above table, we can get the logic below
-    offset_val = builder.constant([offset], dtype=ir.DataType.INT64)
+    offset_val = op.constant([offset], dtype=ir.DataType.INT64)
     if offset < 0:
         # row + offset
         length = op.Add(dim1_size, offset_val)
-        start = builder.constant([0], dtype=ir.DataType.INT64)
+        start = op.constant([0], dtype=ir.DataType.INT64)
     else:  # offset >= 0
         # col - offset
         length = op.Sub(dim2_size, offset_val)
@@ -3922,7 +3973,7 @@ def aten_diagonal(
     # max(min(length, min(row, col)), 0)
     length = op.Max(
         op.Min(length, min_dim_size),
-        builder.constant([0], dtype=ir.DataType.INT64),
+        op.constant([0], dtype=ir.DataType.INT64),
     )
     end = op.Add(start, length)
     result = op.Slice(result, start, end, axes)
@@ -3946,7 +3997,6 @@ def aten_index_put(
     See implementation of `torch.onnx.symbolic_opset11.index_put
     <https://github.com/pytorch/pytorch/blob/main/torch/onnx/symbolic_opset11.py#L212>`_.
     """
-    builder = op.builder
     if any(index is not None and index.dtype == ir.DataType.BOOL for index in indices):
         return _aten_index_put_bool(op, self, indices, values, accumulate)
 
@@ -4013,7 +4063,7 @@ def aten_index_put(
                 index_rank = len(common_ops.require_shape(op, index))
                 index_shape = op.Shape(index)
                 if index_rank < advanced_index_rank:
-                    padding = builder.constant(
+                    padding = op.constant(
                         [1 for _ in range(advanced_index_rank - index_rank)],
                         dtype=ir.DataType.INT64,
                     )
@@ -4042,14 +4092,14 @@ def aten_index_put(
     # advanced indices appear first, and then transpose the result back to original
     # order at the end.
 
-    none_indices_constant = builder.constant(none_indices, dtype=ir.DataType.INT64)
+    none_indices_constant = op.constant(none_indices, dtype=ir.DataType.INT64)
     none_indices_shape = op.Gather(self_shape, none_indices_constant, axis=0)
     target_shape = op.Concat(advanced_indices_shape, none_indices_shape, axis=0)
     target_rank = advanced_index_rank + num_none_indices
 
     # Generate indices tensor required by ONNX ScatterND by unsqueezing an extra dimension and
     # concatenating all advanced indices along this new dimension.
-    minus_one = builder.constant([-1], dtype=ir.DataType.INT64)
+    minus_one = op.constant([-1], dtype=ir.DataType.INT64)
     advanced_index_values = [
         op.Unsqueeze(indices[i], minus_one) for i in advanced_indices
     ]
@@ -4071,7 +4121,7 @@ def aten_index_put(
         # values may need to be transposed before expanding to target shape
         num_padded_dims = target_rank - len(common_ops.require_shape(op, values))
         if num_padded_dims > 0:
-            unsqueezed_dims = builder.constant(
+            unsqueezed_dims = op.constant(
                 list(range(num_padded_dims)), dtype=ir.DataType.INT64
             )
             values = op.Unsqueeze(values, unsqueezed_dims)
@@ -4115,7 +4165,6 @@ def _aten_index_put_bool(
     accumulate: bool = False,
 ) -> ir.Value:
     """index_put(Tensor self, Tensor?[] indices, Tensor values, bool accumulate=False) -> Tensor"""
-    builder = op.builder
 
     bool_mask = indices[0]
     if len(indices) > 1:
@@ -4125,7 +4174,7 @@ def _aten_index_put_bool(
             )
 
         selected_positions = []
-        minus_one = builder.constant([-1], dtype=ir.DataType.INT64)
+        minus_one = op.constant([-1], dtype=ir.DataType.INT64)
         for index in indices:
             if (
                 index is None
@@ -4169,7 +4218,7 @@ def _aten_index_put_bool(
             "Boolean index_put expects a boolean mask as the first index."
         )
 
-    neg_1 = builder.constant([-1], dtype=ir.DataType.INT64)
+    neg_1 = op.constant([-1], dtype=ir.DataType.INT64)
     self_rank = len(common_ops.require_shape(op, self))
     mask_rank = len(common_ops.require_shape(op, bool_mask))
 
@@ -4180,6 +4229,22 @@ def _aten_index_put_bool(
     for _ in range(self_rank - mask_rank):
         expanded_mask = op.Unsqueeze(expanded_mask, neg_1)
     expanded_mask = op.Expand(expanded_mask, op.Shape(self))
+    # Scalar replacement needs no NonZero coordinates or ScatterND updates.
+    # Keep the general selection-shape path below for non-scalar values.
+    if (
+        not accumulate
+        and values.shape is not None
+        and all(isinstance(dim, int) for dim in values.shape)
+        and math.prod(values.shape) == 1
+    ):
+        return aten_masked_fill(op, self, expanded_mask, op.Reshape(values, []))
+    if (
+        not accumulate
+        and 0 < mask_rank < self_rank
+        and values.shape is not None
+        and len(values.shape) <= self_rank - mask_rank + 1
+    ):
+        return _aten_index_put_bool_rows(op, self, bool_mask, expanded_mask, values)
     selected_indices = op.Transpose(op.NonZero(expanded_mask), perm=[1, 0])
 
     # Broadcast ``values`` to the selection shape ``[num_true, *self.shape[mask_rank:]]``
@@ -4199,6 +4264,47 @@ def _aten_index_put_bool(
         flat_values,
         reduction="add" if accumulate else None,
     )
+
+
+def _aten_index_put_bool_rows(
+    op: TranslationContext,
+    self: ir.Value,
+    mask: ir.Value,
+    expanded_mask: ir.Value,
+    values: ir.Value,
+) -> ir.Value:
+    """Gather selected rows without NonZero coordinates or data-sized buffers."""
+    self_rank = len(common_ops.require_shape(op, self))
+    mask_rank = len(common_ops.require_shape(op, mask))
+    value_rank = len(common_ops.require_shape(op, values))
+    row_rank = self_rank - mask_rank + 1
+    rows = values
+    if value_rank < row_rank:
+        shape = op.Concat(
+            op.constant([1] * (row_rank - value_rank), dtype=ir.DataType.INT64),
+            op.Shape(values),
+            axis=0,
+        )
+        rows = op.Reshape(values, shape, allowzero=1)
+    flat_mask = op.Reshape(mask, [-1])
+    mask_size = op.Shape(flat_mask)
+    row_count = op.Shape(rows, start=0, end=1)
+    positions = op.CumSum(op.Cast(flat_mask, to=ir.DataType.INT64), 0)
+    positions = op.Where(
+        op.Equal(row_count, 1), op.constant(1, dtype=ir.DataType.INT64), positions
+    )
+    positions = op.Where(flat_mask, positions, op.constant(0, dtype=ir.DataType.INT64))
+    prefix_end = op.Min(row_count, mask_size)
+    prefix = op.Slice(rows, [0], prefix_end, [0])
+    # No dummy payload is allocated when the mask itself is empty. Otherwise
+    # false entries select row zero, even when there are zero update rows.
+    sentinel_rows = op.Cast(op.Greater(mask_size, 0), to=ir.DataType.INT64)
+    sentinel_shape = op.Concat(sentinel_rows, op.Shape(rows, start=1), axis=0)
+    sentinel = op.Expand(op.cast_like(0, values), sentinel_shape)
+    gathered = op.Gather(op.Concat(sentinel, prefix, axis=0), positions, axis=0)
+    target = op.Concat(mask_size, op.Shape(self, start=mask_rank), axis=0)
+    updates = op.Reshape(op.Expand(gathered, target), op.Shape(self), allowzero=1)
+    return aten_masked_fill(op, self, expanded_mask, updates)
 
 
 def aten_std(op: TranslationContext, self: ir.Value, unbiased: bool = True) -> ir.Value:
@@ -4359,9 +4465,9 @@ def _aten_var_onnx(
     # Adjust var according to correction value
     if correction > 0.0:
         self_shape = op.Shape(self)
-        numel_float = op.CastLike(op.ReduceProd(self_shape, keepdims=False), self)
+        numel_float = op.cast_like(op.ReduceProd(self_shape, keepdims=False), self)
         mul = op.Mul(var, numel_float)
-        sub = op.Sub(numel_float, op.CastLike(correction, self))
+        sub = op.Sub(numel_float, op.cast_like(correction, self))
         var = op.Div(mul, sub)
 
     return var
@@ -4374,10 +4480,9 @@ def _aten_var_dim_onnx(
     correction: float,
     keepdim: bool = False,
 ) -> ir.Value:
-    builder = op.builder
     dims = op.Reshape(
         common_ops.merge_dims(op, dims),
-        builder.constant([-1], dtype=ir.DataType.INT64),
+        op.constant([-1], dtype=ir.DataType.INT64),
     )
     # Computer mean and var
     sub_mean = op.Sub(self, op.ReduceMean(self, dims, keepdims=True))
@@ -4387,9 +4492,9 @@ def _aten_var_dim_onnx(
     if correction > 0.0:
         self_shape = op.Shape(self)
         dim_size = op.Gather(self_shape, dims, axis=0)
-        numel_float = op.CastLike(op.ReduceProd(dim_size, keepdims=False), self)
+        numel_float = op.cast_like(op.ReduceProd(dim_size, keepdims=False), self)
         mul = op.Mul(var, numel_float)
-        sub = op.Sub(numel_float, op.CastLike(correction, self))
+        sub = op.Sub(numel_float, op.cast_like(correction, self))
         var = op.Div(mul, sub)
 
     return var
@@ -4462,9 +4567,9 @@ def _aten_var_mean_onnx(
     # Adjust var according to correction value
     if correction > 0.0:
         self_shape = op.Shape(self)
-        numel_float = op.CastLike(op.ReduceProd(self_shape, keepdims=False), self)
+        numel_float = op.cast_like(op.ReduceProd(self_shape, keepdims=False), self)
         mul = op.Mul(var, numel_float)
-        sub = op.Sub(numel_float, op.CastLike(correction, self))
+        sub = op.Sub(numel_float, op.cast_like(correction, self))
         var = op.Div(mul, sub)
 
     return var, mean
@@ -4477,10 +4582,9 @@ def _aten_var_mean_dim_onnx(
     correction: float,
     keepdim: bool = False,
 ) -> tuple[ir.Value, ir.Value]:
-    builder = op.builder
     dims = op.Reshape(
         common_ops.merge_dims(op, dims),
-        builder.constant([-1], dtype=ir.DataType.INT64),
+        op.constant([-1], dtype=ir.DataType.INT64),
     )
     # Computer mean and var
     mean = op.ReduceMean(self, dims, keepdims=keepdim)
@@ -4491,9 +4595,19 @@ def _aten_var_mean_dim_onnx(
     if correction > 0.0:
         self_shape = op.Shape(self)
         dim_size = op.Gather(self_shape, dims, axis=0)
-        numel_float = op.CastLike(op.ReduceProd(dim_size, keepdims=False), self)
+        numel_float = op.cast_like(op.ReduceProd(dim_size, keepdims=False), self)
         mul = op.Mul(var, numel_float)
-        sub = op.Sub(numel_float, op.CastLike(correction, self))
+        sub = op.Sub(numel_float, op.cast_like(correction, self))
         var = op.Div(mul, sub)
 
     return var, mean
+
+
+@onnx_impl(aten.exp.default, complex=True)
+def aten_exp_complex(op: TranslationContext, self: ir.Value) -> ir.Value:
+    """Complex exp via Euler's formula over packed real/imaginary values."""
+    real, imag = op.Gather(self, 0, axis=-1), op.Gather(self, 1, axis=-1)
+    magnitude = op.Exp(real)
+    real = op.Unsqueeze(op.Mul(magnitude, op.Cos(imag)), [-1])
+    imag = op.Unsqueeze(op.Mul(magnitude, op.Sin(imag)), [-1])
+    return op.Concat(real, imag, axis=-1)

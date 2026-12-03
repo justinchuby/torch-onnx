@@ -39,7 +39,7 @@ def test_local_function_infer_scopes():
     class M(torch.nn.Module):
         def forward(self, x):
             # Concatenation of scalars inserts unscoped tensors in IR graph.
-            new_tensor_shape = x.size()[:-1] + (1, 1, -1)
+            new_tensor_shape = x.size()[:-1] + (1, 1, -1)  # noqa: RUF005 - exercise tuple concatenation
             tensor = x.view(*new_tensor_shape)
             return tensor
 
@@ -80,6 +80,7 @@ def test_local_function_infer_scopes():
             program = torch_onnx.export(
                 NativeM().eval(),
                 (x,),
+                opset_version=20,  # This fixture declares an opset-20 function.
                 verbose=False,
                 optimize=False,
                 dynamic_shapes=(

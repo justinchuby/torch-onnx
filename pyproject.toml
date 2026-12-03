@@ -4,27 +4,26 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "torch-onnx"
-version = "0.2.0"
-description = "Experimental tools for converting PyTorch models to ONNX"
+version = "2.15.2"
+description = "Convert PyTorch models to ONNX"
 authors = [{ name = "Justin Chu", email = "justinchu@microsoft.com" }]
 readme = "README.md"
 requires-python = ">=3.11"
-license = {text = "MIT AND BSD-3-Clause"}
+license = {text = "MIT AND BSD-3-Clause AND BSL-1.0"}
 keywords = ["onnx", "pytorch", "converter", "convertion", "exporter"]
 classifiers = [
-  "Development Status :: 3 - Alpha",
+  "Development Status :: 4 - Beta",
   "Environment :: Console",
   "Intended Audience :: Developers",
   "Operating System :: POSIX",
   "Operating System :: MacOS :: MacOS X",
   "Operating System :: Microsoft :: Windows",
-  "Programming Language :: Python :: 3.11",
-  "Programming Language :: Python :: 3.12",
   "License :: OSI Approved :: MIT License",
 ]
 dependencies = [
-  "torch>=2.15,<2.16",
+  "torch",
   "onnx-ir>=1.1.0",
+  "onnx-shape-inference>=0.4.5",
   "onnxscript>=0.7.2",
   "onnx>=1.23.2",
   "typing-extensions",
@@ -38,14 +37,17 @@ Repository = "https://github.com/justinchuby/torch-onnx"
 torch-onnx = "torch_onnx.bin.convert:main"
 
 [tool.setuptools]
-license-files = ["LICENSE", "LICENSE-PYTORCH"]
+license-files = ["LICENSE", "LICENSE-PYTORCH", "LICENSE-CEPHES", "LICENSE-SPECIAL"]
 
 [tool.pytest.ini_options]
 pythonpath = ["tests", "tests/torchlib", "tests/models/regressions"]
 filterwarnings = ["ignore::DeprecationWarning"]
-addopts = '--tb=short --color=yes -m "not integration and not opinfo and not opset29"'
+addopts = '--tb=short --color=yes -m "not integration and not opinfo and not opset29 and not fuzz_long"'
 testpaths = [
+  "tests/compatibility",
   "tests/exporter",
+  "tests/fuzz",
+  "benchmarks/test_performance.py",
   "tests/torchlib",
   "tests/conversion_test.py",
   "tests/decomp_test.py",
@@ -54,10 +56,20 @@ testpaths = [
   "tests/models/regressions",
 ]
 markers = [
+  "fuzz: bounded deterministic exporter differential smoke cases",
+  "fuzz_long: explicit larger differential fuzz campaign; excluded by default",
   "integration: optional model-family or backend-specific suites (FBGEMM references run explicitly in CI)",
   "opinfo: expanded PyTorch OpInfo operator coverage",
   "opset29: requires the pinned ONNX main build; separate development-schema CI job",
 ]
+
+[tool.coverage.run]
+source = ["torch_onnx"]
+branch = true
+
+[tool.coverage.report]
+include_namespace_packages = true
+show_missing = true
 
 [tool.pyrefly]
 project-includes = ["src/torch_onnx"]
@@ -107,6 +119,7 @@ select = [
 ]
 
 ignore = [
+  "PLC0415", # Lazy imports isolate optional dependencies and expensive Torch setup.
   "E501", # line too long
   "PYI041",
   "NPY002",
@@ -114,6 +127,7 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["PLW0108"] # Callback wrappers are intentional tracing fixtures.
 "tests/onnx_test_common.py" = ["UP006", "UP007"]
 "tests/pytorch_test.py" = ["UP006", "UP007"]
 "tests/pytorch_test_common.py" = ["UP006", "UP007"]

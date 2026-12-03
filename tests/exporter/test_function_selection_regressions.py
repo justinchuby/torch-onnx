@@ -223,6 +223,7 @@ def test_local_function(selection):
             program = torch_onnx.export(
                 native,
                 args,
+                opset_version=20,  # Preserve the declared function/attribute semantics.
                 optimize=False,
                 verbose=False,
                 dynamic_shapes=({0: rows}, {0: rows}, {0: rows}),
@@ -263,15 +264,23 @@ def test_local_function(selection):
                 for node in calls:
                     assert node.domain == domain
                     assert {attr.name for attr in node.attribute} == attributes
-            _check_roundtrip_and_optimize(
-                program,
-                original,
-                [
-                    args,
-                    tuple(-value for value in args),
-                    tuple(torch.randn(5, 3) for _ in range(3)),
-                ],
-            )
+            examples = [
+                args,
+                tuple(-value for value in args),
+                tuple(torch.randn(5, 3) for _ in range(3)),
+            ]
+            if selection == "all":
+                # Keep function declarations and mirror their imports for ORT's
+                # nested-function inliner, including the unoptimized graph.
+                imports = {entry.domain for entry in program.model_proto.opset_import}
+                nested_imports = {entry.domain for entry in functions["M"].opset_import}
+                domains = {
+                    "torch.nn.modules.activation",
+                    "torch.nn.modules.normalization",
+                }
+                assert domains <= imports
+                assert domains <= nested_imports
+            _check_roundtrip_and_optimize(program, original, examples)
         finally:
             if program is not None:
                 program.release()

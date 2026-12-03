@@ -103,9 +103,6 @@ def aten_addmm(
 ) -> ir.Value:
     """addmm(Tensor self, Tensor mat1, Tensor mat2, *, Scalar beta=1, Scalar alpha=1) -> Tensor"""
 
-    # NOTE: ONNX Runtime does not support int inputs to Gemm as of 1.16.
-    # To support int inputs, consider an overriding implementation that casts to float and back.
-
     alpha = float(alpha)
     beta = float(beta)
 
@@ -130,10 +127,9 @@ def aten_addbmm(
 
     `batch1` and `batch2` must be 3-D tensors each containing the same number of matrices.
     """
-    builder = op.builder
 
-    axes = builder.constant([0], dtype=ir.DataType.INT64)
-    alpha_val = builder.constant(alpha, dtype=common_ops.require_dtype(op, batch1))
+    axes = op.constant([0], dtype=ir.DataType.INT64)
+    alpha_val = op.constant(alpha, dtype=common_ops.require_dtype(op, batch1))
     reduced_batches = op.ReduceSum(op.MatMul(batch1, batch2), axes, keepdims=False)
     if beta == 0:
         return op.Mul(reduced_batches, alpha_val)
@@ -156,15 +152,15 @@ def aten_baddbmm(
     if alpha is None or (not isinstance(alpha, ir.Value) and alpha == 1):
         mul_a = batch_mul
     else:
-        mul_a = op.Mul(batch_mul, op.CastLike(alpha, self))
+        mul_a = op.Mul(batch_mul, op.cast_like(alpha, self))
     if not isinstance(beta, ir.Value) and beta == 0:
         return mul_a
     if beta is None or (not isinstance(beta, ir.Value) and beta == 1):
         mul_b = self
     else:
-        mul_b = op.Mul(self, op.CastLike(beta, self))
+        mul_b = op.Mul(self, op.cast_like(beta, self))
         if isinstance(beta, ir.Value):
-            zero = op.builder.constant(0, dtype=common_ops.require_dtype(op, self))
+            zero = op.constant(0, dtype=common_ops.require_dtype(op, self))
             mul_b = op.Where(op.Equal(beta, 0), zero, mul_b)
     return op.Add(mul_a, mul_b)
 
@@ -179,7 +175,7 @@ def aten_addmv(
     alpha: float = 1.0,
 ) -> ir.Value:
     """addmv(Tensor self, Tensor mat, Tensor vec, *, Scalar beta=1, Scalar alpha=1) -> Tensor"""
-    alpha_val = op.builder.constant(alpha, dtype=common_ops.require_dtype(op, mat))
+    alpha_val = op.constant(alpha, dtype=common_ops.require_dtype(op, mat))
     product = op.Mul(op.MatMul(mat, vec), alpha_val)
     if beta == 0:
         return product
@@ -200,9 +196,8 @@ def aten_addr(
     Performs the outer-product of vectors vec1 and vec2 and adds it to the matrix input.
     """
     self, vec1, vec2 = _promotion.promote(op, self, vec1, vec2)
-    builder = op.builder
-    vec1_shape = builder.constant([-1, 1], dtype=ir.DataType.INT64)
-    vec2_shape = builder.constant([1, -1], dtype=ir.DataType.INT64)
+    vec1_shape = op.constant([-1, 1], dtype=ir.DataType.INT64)
+    vec2_shape = op.constant([1, -1], dtype=ir.DataType.INT64)
     vec1_reshaped = op.Reshape(vec1, vec1_shape)
     vec2_reshaped = op.Reshape(vec2, vec2_shape)
 
@@ -210,14 +205,14 @@ def aten_addr(
     # https://github.com/pytorch/pytorch/blob/51664489ba6f6b2343bbec9af9ca99185e2a5dbc/aten/src/ATen/native/cpu/LinearAlgebraKernel.cpp#L53-L54
     # When beta == 0, values in self should be ignored,
     # nans and infs in self should not propagate.
-    alpha = op.CastLike(alpha, outer)
+    alpha_value = op.cast_like(alpha, outer)
     if beta == 0.0:
-        result = op.Mul(alpha, outer)
+        result = op.Mul(alpha_value, outer)
     else:
-        beta = op.CastLike(beta, outer)
+        beta_value = op.cast_like(beta, outer)
         result = op.Add(
-            op.Mul(beta, self),
-            op.Mul(alpha, outer),
+            op.Mul(beta_value, self),
+            op.Mul(alpha_value, outer),
         )
 
     return result
@@ -232,15 +227,69 @@ def aten_einsum(
 ) -> ir.Value:
     """einsum(str equation, Tensor[] tensors, *, int[]? path=None) -> Tensor"""
 
+    equation = equation.replace(" ", "")
+    terms = equation.split("->")[0].split(",")
+    ellipsis_sizes = [
+        len(common_ops.require_shape(op, tensor)) - len(term.replace("...", ""))
+        for term, tensor in zip(terms, tensors, strict=True)
+        if "..." in term
+    ]
+    if ellipsis_sizes:
+        # ONNX requires equally many ellipsis axes on each operand carrying it.
+        # Prepend singleton axes inside each shorter ellipsis to right-align them.
+        widest = max(ellipsis_sizes)
+        normalized = []
+        for term, tensor in zip(terms, tensors, strict=True):
+            if "..." in term:
+                width = len(common_ops.require_shape(op, tensor)) - len(
+                    term.replace("...", "")
+                )
+                missing = widest - width
+                if missing:
+                    offset = term.index("...")
+                    tensor = op.Unsqueeze(tensor, list(range(offset, offset + missing)))
+            normalized.append(tensor)
+        tensors = normalized
     # Unpack the explicit tensor list into ONNX's variadic inputs.
     if common_ops.require_dtype(op, tensors[0]) == ir.DataType.BOOL:
-        return op.Cast(
-            op.Einsum(
-                *(op.Cast(tensor, to=ir.DataType.INT64) for tensor in tensors),
-                equation=equation,
-            ),
-            to=ir.DataType.BOOL,
+        integer_tensors = [op.Cast(tensor, to=ir.DataType.INT64) for tensor in tensors]
+        integer_equation = equation
+        if (
+            len(tensors) == 1
+            and "..." in terms[0]
+            and "->" in equation
+            and "..." not in equation.split("->")[1]
+        ):
+            # PyTorch allows summing ellipsis axes; ONNX Einsum does not.
+            offset = terms[0].index("...")
+            width = ellipsis_sizes[0]
+            if width:
+                integer_tensors[0] = op.ReduceSum(
+                    integer_tensors[0], list(range(offset, offset + width)), keepdims=0
+                )
+            integer_equation = equation.replace("...", "")
+        result = op.Einsum(
+            *integer_tensors,
+            equation=integer_equation,
         )
+        if len(tensors) == 1:
+            # Diagonal extraction and permutation retain bool; summation promotes
+            # to int64, even when a reduced dimension has size zero or one.
+            term = terms[0]
+            labels = term.replace("...", "")
+            output = (
+                equation.split("->")[1]
+                if "->" in equation
+                else "..."
+                + "".join(label for label in labels if labels.count(label) == 1)
+            )
+            reduces_labels = any(label not in output for label in labels)
+            reduces_ellipsis = (
+                "..." in term and "..." not in output and bool(ellipsis_sizes[0])
+            )
+            if reduces_labels or reduces_ellipsis:
+                return result
+        return op.Cast(result, to=ir.DataType.BOOL)
     return op.Einsum(*tensors, equation=equation)
 
 
@@ -265,7 +314,7 @@ def aten_copy(
 ) -> ir.Value:
     """copy(Tensor self, Tensor src, bool non_blocking=False) -> Tensor"""
 
-    return op.Expand(op.CastLike(src, self), op.Shape(self))
+    return op.Expand(op.cast_like(src, self), op.Shape(self))
 
 
 @onnx_impl(aten.detach.default)
@@ -316,7 +365,6 @@ def aten_linalg_vector_norm(
     dtype: int = -1,
 ) -> ir.Value:
     """linalg_vector_norm(Tensor self, Scalar ord=2, int[1]? dim=None, bool keepdim=False, *, ScalarType? dtype=None) -> Tensor"""
-    builder = op.builder
 
     if dtype != -1 and dtype is not None:
         self = op.Cast(self, to=dtype)
@@ -324,12 +372,12 @@ def aten_linalg_vector_norm(
     else:
         elem_dtype = common_ops.require_dtype(op, self)
     if dim is None:
-        self = op.Reshape(self, builder.constant([-1], dtype=ir.DataType.INT64))
+        self = op.Reshape(self, op.constant([-1], dtype=ir.DataType.INT64))
         keepdim = False
     else:
         if not isinstance(dim, ir.Value):
-            dim = builder.constant(dim, dtype=ir.DataType.INT64)
-        dim = op.Reshape(dim, builder.constant([-1], dtype=ir.DataType.INT64))
+            dim = op.constant(dim, dtype=ir.DataType.INT64)
+        dim = op.Reshape(dim, op.constant([-1], dtype=ir.DataType.INT64))
 
     if math.isinf(ord):
         self = op.Abs(self)
@@ -346,10 +394,18 @@ def aten_linalg_vector_norm(
     elif ord == 2.0:
         return op.ReduceL2(self, dim, keepdims=keepdim)
     else:
-        ord_val = op.builder.constant(ord, dtype=elem_dtype)
-        exp = op.builder.constant(1 / ord, dtype=elem_dtype)
+        ord_val = op.constant(ord, dtype=elem_dtype)
+        exp = op.constant(1 / ord, dtype=elem_dtype)
         if ord < 0 or ord % 2 != 0:
             # Not an even integer (could be odd, fractional or negative), use Abs
             self = op.Abs(self)
         self_pow = op.Pow(self, ord_val)
         return op.Pow(op.ReduceSum(self_pow, dim, keepdims=keepdim), exp)
+
+
+@onnx_impl("aten::mm.dtype")
+def aten_mm_dtype(
+    op: TranslationContext, self: ir.Value, mat2: ir.Value, out_dtype: int
+) -> ir.Value:
+    """Cast operands before MatMul so accumulation uses the requested dtype."""
+    return op.MatMul(op.Cast(self, to=out_dtype), op.Cast(mat2, to=out_dtype))

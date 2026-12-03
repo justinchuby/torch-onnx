@@ -255,41 +255,126 @@ def aten_cross_entropy_loss(
     self: ir.Value,
     target: ir.Value,
     weight: ir.Value | None = None,
-    reduction: int = 1,  # default is 'mean'
+    reduction: int = 1,
     ignore_index: int = -100,
-    label_smoothing: float = 0.0,  # this was ignored due to ONNX not support
+    label_smoothing: float = 0.0,
 ) -> ir.Value:
-    """cross_entropy_loss(Tensor self, Tensor target, Tensor? weight=None, int reduction=Mean, SymInt ignore_index=-100, float label_smoothing=0.0) -> Tensor"""
+    """Cross entropy with class-index or probability targets and label smoothing."""
+    unbatched = len(common_ops.require_shape(op, self)) == 1
+    if unbatched:
+        self = op.Unsqueeze(self, [0])
+        target = op.Unsqueeze(target, [0])
+    rank = len(common_ops.require_shape(op, self))
+    reduction_name = {0: "none", 1: "mean", 2: "sum"}[reduction]
+    if not 0.0 <= label_smoothing <= 1.0:
+        raise ValueError("label_smoothing must be between 0 and 1")
+    # Keep the integer class count exact until the consuming loss computation
+    # chooses its dtype (probability targets can be wider than the logits).
+    classes = op.Gather(op.Shape(self), 1)
+    if weight is not None:
+        broadcast_weight = op.Reshape(weight, [1, -1, *([1] * (rank - 2))])
+    else:
+        broadcast_weight = None
 
-    if reduction == 0:  # "none"
-        result, _ = op.SoftmaxCrossEntropyLoss(
+    if common_ops.require_dtype(op, target).is_floating_point():
+        log_probs = op.LogSoftmax(self, axis=1)
+        probabilities = target
+        if label_smoothing:
+            probabilities = op.Add(
+                op.Mul(target, 1.0 - label_smoothing),
+                op.Div(
+                    op.cast_like(label_smoothing, target), op.cast_like(classes, target)
+                ),
+            )
+        probabilities, log_probs = _promotion.promote(op, probabilities, log_probs)
+        loss = op.Mul(probabilities, log_probs)
+        if broadcast_weight is not None:
+            loss, broadcast_weight = _promotion.promote(op, loss, broadcast_weight)
+            loss = op.Mul(loss, broadcast_weight)
+        loss = op.Neg(op.ReduceSum(loss, [1], keepdims=False))
+        if reduction == 1:
+            loss = op.ReduceMean(loss, keepdims=False)
+        elif reduction == 2:
+            loss = op.ReduceSum(loss, keepdims=False)
+    else:
+        loss, log_probs = op.SoftmaxCrossEntropyLoss(
             self,
             target,
             weight,
-            reduction="none",
+            reduction=reduction_name,
             ignore_index=ignore_index,
             outputs=2,
         )
-    elif reduction == 2:  # "sum"
-        result, _ = op.SoftmaxCrossEntropyLoss(
-            self,
-            target,
-            weight,
-            reduction="sum",
-            ignore_index=ignore_index,
-            outputs=2,
-        )
-    else:  # "mean", default
-        result, _ = op.SoftmaxCrossEntropyLoss(
-            self,
-            target,
-            weight,
-            reduction="mean",
-            ignore_index=ignore_index,
-            outputs=2,
-        )
+        if label_smoothing:
+            smooth = log_probs
+            if broadcast_weight is not None:
+                smooth = op.Mul(smooth, broadcast_weight)
+            smooth = op.Neg(op.ReduceSum(smooth, [1], keepdims=False))
+            valid = op.Not(op.Equal(target, ignore_index))
+            smooth = op.Where(valid, smooth, 0.0)
+            if reduction != 0:
+                smooth = op.ReduceSum(smooth, keepdims=False)
+                if reduction == 1:
+                    if weight is None:
+                        normalizer = op.cast_like(valid, self)
+                    else:
+                        safe_target = op.Where(valid, target, 0)
+                        normalizer = op.Where(
+                            valid, op.Gather(weight, safe_target), 0.0
+                        )
+                    smooth = op.Div(smooth, op.ReduceSum(normalizer, keepdims=False))
+            loss = op.Add(
+                op.Mul(loss, 1.0 - label_smoothing),
+                op.Mul(
+                    smooth,
+                    op.Div(
+                        op.cast_like(label_smoothing, self), op.cast_like(classes, self)
+                    ),
+                ),
+            )
+    if unbatched and reduction == 0:
+        loss = op.Squeeze(loss, [0])
+    return loss
 
-    return result
+
+@onnx_impl(aten.binary_cross_entropy_with_logits.default)
+def aten_binary_cross_entropy_with_logits(
+    op: TranslationContext,
+    self: ir.Value,
+    target: ir.Value,
+    weight: ir.Value | None = None,
+    pos_weight: ir.Value | None = None,
+    reduction: int = 1,
+) -> ir.Value:
+    """Use stable softplus instead of taking Log of a saturated Sigmoid."""
+    # Stable log-sum-exp avoids overflow for large negative logits. Keep this
+    # compact: compensating tiny log1p tails adds several full-tensor passes.
+    log_term = op.Add(
+        op.Max(op.Neg(self), 0.0),
+        op.Log(op.Add(op.Exp(op.Neg(op.Abs(self))), 1.0)),
+    )
+    if pos_weight is not None:
+        pos_delta, promoted_target = _promotion.promote(
+            op, op.Sub(pos_weight, 1.0), target
+        )
+        log_weight = op.Add(op.Mul(pos_delta, promoted_target), 1.0)
+        log_weight, log_term = _promotion.promote(op, log_weight, log_term)
+        # ATen multiplies log_sigmoid_input in place, retaining input dtype.
+        log_term = op.cast_like(op.Mul(log_weight, log_term), self)
+    negative_weight, promoted_self = _promotion.promote(op, op.Sub(1.0, target), self)
+    # Match ATen's (1-target).mul_(input).sub_(log_sigmoid_input) stages.
+    # Delaying these casts changes cancellation for mixed input/target dtypes.
+    linear_term = op.cast_like(op.Mul(negative_weight, promoted_self), target)
+    linear_term, log_term = _promotion.promote(op, linear_term, log_term)
+    loss = op.cast_like(op.Add(linear_term, log_term), target)
+    if weight is not None:
+        loss, weight = _promotion.promote(op, loss, weight)
+        loss = op.cast_like(op.Mul(loss, weight), target)
+    if reduction == 1:
+        loss = op.ReduceMean(loss, keepdims=False)
+    elif reduction == 2:
+        loss = op.ReduceSum(loss, keepdims=False)
+    return loss
 
 
 @onnx_impl(aten.elu.default)
@@ -302,10 +387,10 @@ def aten_elu(
 ) -> ir.Value:
     """elu(Tensor self, Scalar alpha=1, Scalar scale=1, Scalar input_scale=1) -> Tensor"""
 
-    input_scale = op.CastLike(input_scale, self)
-    scale = op.CastLike(scale, self)
-    self = op.Mul(self, input_scale)
-    return op.Mul(op.Elu(self, alpha=alpha), scale)
+    input_scale_value = op.cast_like(input_scale, self)
+    scale_value = op.cast_like(scale, self)
+    self = op.Mul(self, input_scale_value)
+    return op.Mul(op.Elu(self, alpha=alpha), scale_value)
 
 
 @onnx_impl(aten.gelu.default, opset_introduced=18)
@@ -323,42 +408,36 @@ def aten_gelu(
 
 def _aten_gelu_approximate_none(op: TranslationContext, self: ir.Value) -> ir.Value:
     """gelu(Tensor self, *, str approximate='none') -> Tensor"""
-    builder = op.builder
 
     # GELU(x) = 0.5 * x * [1 + ERF(x/sqrt(2)]
     inner = op.Div(
         self,
-        builder.constant(1.4142135623730951, dtype=common_ops.require_dtype(op, self)),
+        op.constant(1.4142135623730951, dtype=common_ops.require_dtype(op, self)),
     )
     erf = op.Erf(inner)
-    inner = op.Add(erf, builder.constant(1, dtype=common_ops.require_dtype(op, self)))
-    inner = op.Mul(
-        builder.constant(0.5, dtype=common_ops.require_dtype(op, self)), inner
-    )
+    inner = op.Add(erf, op.constant(1, dtype=common_ops.require_dtype(op, self)))
+    inner = op.Mul(op.constant(0.5, dtype=common_ops.require_dtype(op, self)), inner)
     result = op.Mul(self, inner)
     return result
 
 
 def _aten_gelu_approximate_tanh(op: TranslationContext, self: ir.Value) -> ir.Value:
     """gelu(Tensor self, *, str approximate='none') -> Tensor"""
-    builder = op.builder
 
     # GELU(x) = 0.5 * x * {1 + Tanh[\sqrt(2/pi) * (x + 0.044715 * x^3)]}
-    cubed = op.Pow(self, builder.constant(3, dtype=common_ops.require_dtype(op, self)))
+    cubed = op.Pow(self, op.constant(3, dtype=common_ops.require_dtype(op, self)))
     inner = op.Mul(
-        builder.constant(0.044715, dtype=common_ops.require_dtype(op, self)), cubed
+        op.constant(0.044715, dtype=common_ops.require_dtype(op, self)), cubed
     )
     inner = op.Add(self, inner)
     # math.sqrt(2.0/math.pi) = 0.7978845608028654
-    sqrt_two_over_pi = builder.constant(
+    sqrt_two_over_pi = op.constant(
         0.7978845608028654, dtype=common_ops.require_dtype(op, self)
     )
     inner = op.Mul(sqrt_two_over_pi, inner)
     inner = op.Tanh(inner)
-    inner = op.Add(inner, builder.constant(1, dtype=common_ops.require_dtype(op, self)))
-    inner = op.Mul(
-        builder.constant(0.5, dtype=common_ops.require_dtype(op, self)), inner
-    )
+    inner = op.Add(inner, op.constant(1, dtype=common_ops.require_dtype(op, self)))
+    inner = op.Mul(op.constant(0.5, dtype=common_ops.require_dtype(op, self)), inner)
     result = op.Mul(self, inner)
     return result
 
@@ -459,15 +538,14 @@ def _get_im2col_indices_along_dim(
 
 
 def _get_im2col_padded_input(op: TranslationContext, input, padding_h, padding_w):
-    builder = op.builder
     # Input is always 4-D tensor (N, C, H, W)
     # Padding tensor has the following format: (padding_h, padding_w)
     # Reshape the padding to follow ONNX format: (dim1_begin, dim2_begin,...,dim1_end, dim2_end,...)
     pad = op.Concat(
-        builder.constant([0, 0], dtype=ir.DataType.INT64),
+        op.constant([0, 0], dtype=ir.DataType.INT64),
         op.Unsqueeze(padding_h, [0]),
         op.Unsqueeze(padding_w, [0]),
-        builder.constant([0, 0], dtype=ir.DataType.INT64),
+        op.constant([0, 0], dtype=ir.DataType.INT64),
         op.Unsqueeze(padding_h, [0]),
         op.Unsqueeze(padding_w, [0]),
         axis=0,
@@ -476,7 +554,6 @@ def _get_im2col_padded_input(op: TranslationContext, input, padding_h, padding_w
 
 
 def _get_im2col_output_shape(op: TranslationContext, input, kernel_h, kernel_w):
-    builder = op.builder
     input_shape = op.Shape(input)
     batch_dim = op.Gather(input_shape, 0, axis=0)
     channel_dim = op.Gather(input_shape, 1, axis=0)
@@ -485,7 +562,7 @@ def _get_im2col_output_shape(op: TranslationContext, input, kernel_h, kernel_w):
     return op.Concat(
         op.Unsqueeze(batch_dim, [0]),
         op.Unsqueeze(channel_unfolded, [0]),
-        builder.constant([-1], dtype=ir.DataType.INT64),
+        op.constant([-1], dtype=ir.DataType.INT64),
         axis=0,
     )
 
@@ -929,7 +1006,6 @@ def _aten_max_pool_with_indices_onnx(
     n_dims_zero: Sequence[int],
     n_dims_axes: Sequence[int],
 ) -> tuple[ir.Value, ir.Value]:
-    builder = op.builder
     padding, ceil_mode = _static_ceil_pool_padding(
         op, self, kernel_size, stride, padding, dilation, ceil_mode
     )
@@ -989,9 +1065,9 @@ def _aten_max_pool_with_indices_onnx(
         outputs=2,
     )
 
-    ends = builder.constant(n_dims_one, dtype=ir.DataType.INT64)
-    starts = builder.constant(n_dims_zero, dtype=ir.DataType.INT64)
-    axes = builder.constant(n_dims_axes, dtype=ir.DataType.INT64)
+    ends = op.constant(n_dims_one, dtype=ir.DataType.INT64)
+    starts = op.constant(n_dims_zero, dtype=ir.DataType.INT64)
+    axes = op.constant(n_dims_axes, dtype=ir.DataType.INT64)
 
     delta = op.Slice(flatten_indices, starts, ends, axes)
     indices = op.Sub(indices, delta)
@@ -1094,9 +1170,9 @@ def aten_nll_loss_forward(
     output = aten_nll_loss(op, self, target, weight, reduction, ignore_index)
     # FIXME: Fake a total_weight tensor for now. It should be different based on weight, reduction and ignore_index
     if weight is None:
-        total_weight = op.CastLike(op.Size(output), self)
+        total_weight = op.cast_like(op.Size(output), self)
     else:
-        total_weight = op.CastLike(op.Size(output), weight)
+        total_weight = op.cast_like(op.Size(output), weight)
     return output, total_weight
 
 
@@ -1104,7 +1180,6 @@ def _process_padding(
     op: TranslationContext, padding: Sequence[ir.Value | int], rank: int
 ) -> ir.Value:
     """Convert PyTorch padding for ONNX Pad."""
-    builder = op.builder
     if not isinstance(padding, list | tuple):
         raise ValueError(
             f"ONNX padding expects a list or tuple, got {type(padding).__name__}. "
@@ -1120,12 +1195,12 @@ def _process_padding(
         paddings = []
         for pad in padding:
             if isinstance(pad, int):
-                paddings.append(builder.constant([pad], dtype=ir.DataType.INT64))
+                paddings.append(op.constant([pad], dtype=ir.DataType.INT64))
             else:
                 # Dynamic value
                 paddings.append(op.Reshape(pad, [-1]))
         # Create a series of 1d zero tensors
-        zero = builder.constant([0], dtype=ir.DataType.INT64)
+        zero = op.constant([0], dtype=ir.DataType.INT64)
         zeros = [zero] * (rank * 2 - len(paddings))
         paddings = [*paddings, *zeros]
         # Interleave the padding values
@@ -1144,6 +1219,29 @@ def aten_pad(
     """pad(Tensor self, SymInt[] pad, str mode="constant", float? value=None) -> Tensor"""
 
     rank = len(common_ops.require_shape(op, self))
+    if mode == "circular" and op.builder.opset < 19:
+        # Pad's wrap mode was introduced in opset 19. Older schemas need
+        # modular gather indices to express circular padding.
+        result = self
+        for index in range(0, len(pad), 2):
+            before, after = pad[index : index + 2]
+            axis = rank - index // 2 - 1
+            before = op.cast_like(before, op.constant(0, dtype=ir.DataType.INT64))
+            after = op.cast_like(after, before)
+            size = op.Gather(op.Shape(result), axis)
+            start = op.Max(op.Neg(before), 0)
+            end = op.Sub(size, op.Max(op.Neg(after), 0))
+            cropped = op.Slice(
+                result, op.Reshape(start, [1]), op.Reshape(end, [1]), [axis]
+            )
+            cropped_size = op.Gather(op.Shape(cropped), axis)
+            positions = op.Range(
+                op.Neg(op.Max(before, 0)), op.Add(cropped_size, op.Max(after, 0)), 1
+            )
+            # Keep the divisor defined even when both the axis and range are empty.
+            indices = op.Mod(positions, op.Max(cropped_size, 1))
+            result = op.Gather(cropped, indices, axis=axis)
+        return result
     paddings = _process_padding(op, pad, rank)
     const_value = (
         op.Constant(value=ir.tensor(value, dtype=ir.DataType(self.dtype)))
@@ -1197,16 +1295,22 @@ def aten_reflection_pad3d(
 def aten_relu(op: TranslationContext, self: ir.Value) -> ir.Value:
     """relu(Tensor self) -> Tensor"""
 
+    if common_ops.require_dtype(op, self) in (
+        ir.DataType.UINT8,
+        ir.DataType.UINT16,
+        ir.DataType.UINT32,
+        ir.DataType.UINT64,
+    ):
+        return op.Identity(self)
     return op.Relu(self)
 
 
 @onnx_impl(aten.relu6.default)
 def aten_relu6(op: TranslationContext, self: ir.Value) -> ir.Value:
     """relu6(Tensor self) -> Tensor"""
-    builder = op.builder
 
-    zero = op.CastLike(builder.constant(0, dtype=ir.DataType.INT64), self)
-    six = op.CastLike(builder.constant(6, dtype=ir.DataType.INT64), self)
+    zero = op.cast_like(0, self)
+    six = op.cast_like(6, self)
     return op.Clip(self, zero, six)
 
 
@@ -1260,23 +1364,22 @@ def _causal_attention_mask(
     Returns:
         Tensor of shape [L, S]
     """
-    builder = op.builder
     q_shape = op.Shape(query)
     k_shape = op.Shape(key)
 
     target_length = op.Slice(
         q_shape,
-        builder.constant([-2], dtype=ir.DataType.INT64),
-        builder.constant([-1], dtype=ir.DataType.INT64),
+        op.constant([-2], dtype=ir.DataType.INT64),
+        op.constant([-1], dtype=ir.DataType.INT64),
     )
     source_length = op.Slice(
         k_shape,
-        builder.constant([-2], dtype=ir.DataType.INT64),
-        builder.constant([-1], dtype=ir.DataType.INT64),
+        op.constant([-2], dtype=ir.DataType.INT64),
+        op.constant([-1], dtype=ir.DataType.INT64),
     )
     # attn_mask = torch.ones(L, S) := {
     size = op.Concat(target_length, source_length, axis=0)
-    attn_mask = op.Expand(builder.constant(1.0, dtype=ir.DataType.FLOAT), size)
+    attn_mask = op.Expand(op.constant(1.0, dtype=ir.DataType.FLOAT), size)
     # }
     attn_mask = op.Trilu(attn_mask, upper=0)
     # The causal mask has 0s in the lower triangle and the lowest representable value
@@ -1286,7 +1389,7 @@ def _causal_attention_mask(
     # The constants are built in the query dtype directly rather than in float32 and
     # cast down, because casting float32's lowest value to float16 overflows to -inf.
     attn_mask = op.Where(
-        op.Equal(attn_mask, builder.constant(0.0, dtype=ir.DataType.FLOAT)),
+        op.Equal(attn_mask, op.constant(0.0, dtype=ir.DataType.FLOAT)),
         op.Constant(
             value=ir.tensor(
                 common_ops.require_dtype(op, query).min,
@@ -1342,31 +1445,33 @@ def aten_scaled_dot_product_attention(
             "Set is_causal=False or omit attn_mask."
         )
 
-    if not (
-        len(common_ops.require_shape(op, query)) == 4
-        and len(common_ops.require_shape(op, key)) == 4
-        and len(common_ops.require_shape(op, value)) == 4
-    ):
+    ranks = [
+        len(common_ops.require_shape(op, tensor)) for tensor in (query, key, value)
+    ]
+    if any(rank < 2 for rank in ranks):
         raise ValueError(
-            "Native opset18 attention requires 4D query, key, and value. "
-            f"Got shapes {query.shape}, {key.shape}, and {value.shape}. "
-            "Reshape inputs to [batch, heads, sequence, channels]."
+            "SDPA requires query, key and value with at least 2 dimensions "
+            f"[..., sequence, channels]; got {query.shape}, {key.shape}, {value.shape}."
         )
 
     # Reference: https://pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html
     scale_tensor = _attention_scale(op, query) if scale is None else scale
-    scale_tensor = op.CastLike(scale_tensor, query)
+    scale_tensor = op.cast_like(scale_tensor, query)
 
     if is_causal:
         attn_mask = _causal_attention_mask(op, query, key)
 
     if enable_gqa:
-        query_heads = common_ops.require_shape(op, query)[1]
-        key_heads = common_ops.require_shape(op, key)[1]
+        if any(rank < 3 for rank in ranks):
+            raise ValueError(
+                "Grouped-query attention requires a head dimension at axis -3."
+            )
+        query_heads = common_ops.require_shape(op, query)[-3]
+        key_heads = common_ops.require_shape(op, key)[-3]
         if not isinstance(query_heads, int) or not isinstance(key_heads, int):
             raise ValueError(
                 "Grouped-query attention needs known query and key head counts. "
-                "Keep dimension 1 static when exporting with enable_gqa=True."
+                "Keep dimension -3 static when exporting with enable_gqa=True."
             )
         if query_heads != key_heads:
             key, value = _attention_repeat_kv_for_group_query(op, query, key, value)
@@ -1420,31 +1525,20 @@ def aten__scaled_dot_product_flash_attention_for_cpu(
 
 
 def _attention(op: TranslationContext, query, key, value, attn_mask, scale, dropout_p):
-    builder = op.builder
-    # Swap the last two axes of key.
-    key_shape = op.Shape(key)
-    key_last_dim = op.Slice(key_shape, [-1], [_INT64_MAX])
-    key_second_last_dim = op.Slice(key_shape, [-2], [-1])
-    key_first_dims = op.Slice(key_shape, [_INT64_MIN], [-2])
-    # Contract the dimensions that are not the last two so we can transpose
-    # with a static permutation.
-    key_squeezed_shape = op.Concat([-1], key_second_last_dim, key_last_dim, axis=0)
-    key_squeezed = op.Reshape(key, key_squeezed_shape)
-    key_squeezed_transposed = op.Transpose(key_squeezed, perm=[0, 2, 1])
-    key_transposed_shape = op.Concat(
-        key_first_dims, key_last_dim, key_second_last_dim, axis=0
-    )
-    key_transposed = op.Reshape(key_squeezed_transposed, key_transposed_shape)
+    # Rank is known at export time even when dimension sizes are symbolic.
+    # Transpose directly to preserve empty axes (flattening through -1 does not).
+    rank = len(common_ops.require_shape(op, key))
+    key_transposed = op.Transpose(key, perm=[*range(rank - 2), rank - 1, rank - 2])
     # https://github.com/pytorch/pytorch/blob/12da0c70378b5be9135c6fda62a9863bce4a4818/aten/src/ATen/native/transformers/attention.cpp#L653
     # Scale q, k before matmul for stability see https://tinyurl.com/sudb9s96 for math.
     query_scaled = op.Mul(query, op.Sqrt(scale))
     key_scaled = op.Mul(
         key_transposed,
-        op.CastLike(op.Sqrt(scale), key_transposed),
+        op.cast_like(op.Sqrt(scale), key_transposed),
     )
     logits = op.MatMul(query_scaled, key_scaled)
     boolean_mask = attn_mask is not None and attn_mask.dtype == ir.DataType.BOOL
-    zero = builder.constant(0.0, dtype=query.dtype)
+    zero = op.constant(0.0, dtype=query.dtype)
     if attn_mask is not None:
         mask = attn_mask
         if boolean_mask:
@@ -1452,7 +1546,7 @@ def _attention(op: TranslationContext, query, key, value, attn_mask, scale, drop
             mask = op.Where(
                 mask,
                 zero,
-                builder.constant(query.dtype.min, dtype=query.dtype),
+                op.constant(query.dtype.min, dtype=query.dtype),
             )
         logits = op.Add(logits, mask)
     attn_weight = op.Softmax(logits, axis=-1)
@@ -1490,8 +1584,8 @@ def aten_softplus(
 ) -> ir.Value:
     """softplus(Tensor self, Scalar beta=1, Scalar threshold=20) -> Tensor"""
     dtype = common_ops.require_dtype(op, self)
-    beta_val = op.builder.constant(beta, dtype=dtype)
-    threshold_val = op.builder.constant(threshold, dtype=dtype)
+    beta_val = op.constant(beta, dtype=dtype)
+    threshold_val = op.constant(threshold, dtype=dtype)
     self_scaled = op.Mul(self, beta_val)
     softplus = op.Div(op.Softplus(self_scaled), beta_val)
     return op.Where(op.Greater(self_scaled, threshold_val), self, softplus)
@@ -1544,12 +1638,11 @@ def _aten_upsample_scales(
     cubic_coeff_a: float = -0.75,
     exclude_outside: int = 0,
 ) -> ir.Value:
-    builder = op.builder
     # For 2D the format is [1.0, 1.0, scale_h, scale_w]; include every spatial axis.
     return op.Resize(
         self,
         None,
-        builder.constant(
+        op.constant(
             [1.0] * (len(common_ops.require_shape(op, self)) - len(scale_factors))
             + list(scale_factors),
             dtype=ir.DataType.FLOAT,
@@ -1944,11 +2037,10 @@ def _aten__scaled_dot_product_flash_attention_fillin_empty_outputs(
     op: TranslationContext,
     query: ir.Value,
 ) -> tuple[ir.Value, ir.Value, ir.Value, ir.Value]:
-    builder = op.builder
     query_first_three_dims = op.Slice(
         op.Shape(query),
-        builder.constant([0], dtype=ir.DataType.INT64),
-        builder.constant([3], dtype=ir.DataType.INT64),
+        op.constant([0], dtype=ir.DataType.INT64),
+        op.constant([3], dtype=ir.DataType.INT64),
     )
     logsumexp = op.Expand(0.0, query_first_three_dims)
     empty_tensor_int = op.ConstantOfShape(
@@ -1958,7 +2050,7 @@ def _aten__scaled_dot_product_flash_attention_fillin_empty_outputs(
     empty_tensor_float = op.ConstantOfShape(
         op.Constant(value=ir.tensor([], dtype=ir.DataType.INT64)),
     )
-    empty_int = builder.constant(0, dtype=ir.DataType.INT64)
+    empty_int = op.constant(0, dtype=ir.DataType.INT64)
 
     return logsumexp, empty_tensor_int, empty_int, empty_tensor_float
 
@@ -2024,13 +2116,12 @@ def _aten_scaled_dot_product_efficient_attention_fillin_empty_outputs(
     compute_log_sumexp: bool,
 ) -> tuple[ir.Value, ir.Value]:
     """_scaled_dot_product_efficient_attention(Tensor query, Tensor key, Tensor value, Tensor? attn_bias, bool compute_log_sumexp, float dropout_p=0.0, bool is_causal=False, *, float? scale=None) -> (Tensor output, Tensor log_sumexp, Tensor philox_seed, Tensor philox_offset)"""
-    builder = op.builder
 
     query = op.Transpose(query, perm=[0, 2, 1, 3])
     query_shape = op.Shape(query)
     query_first_dims = op.Slice(
         query_shape,
-        builder.constant([_INT64_MIN], dtype=ir.DataType.INT64),
+        op.constant([_INT64_MIN], dtype=ir.DataType.INT64),
         [1],
     )
     query_second_dims = op.Slice(query_shape, [1], [2])

@@ -30,6 +30,7 @@ from torch_onnx import (
     _custom_translation,
     _dispatching,
     _errors,
+    _exporter_compat,
     _flags,
     _fx_passes,
     _ir_builder,
@@ -37,6 +38,7 @@ from torch_onnx import (
     _onnx_program,
     _registration,
     _reporting,
+    _torch_compat,
     _type_casting,
     _verification,
 )
@@ -160,7 +162,7 @@ class TorchTensor(ir.Tensor):
             # Disable any fake mode so calling detach() etc. will return a real tensor
             tensor = self.raw.detach().cpu().contiguous()
 
-        if torch._subclasses.fake_tensor.is_fake_tensor(tensor):
+        if _torch_compat.is_fake_tensor(tensor):
             raise TypeError(
                 f"Cannot take content out from the FakeTensor ('{self.name}'). Please replace the tensor "
                 "with a tensor backed by real data using ONNXProgram.apply_weights() "
@@ -410,6 +412,7 @@ def _handle_call_function_node(
     """
     if node.target is operator.getitem:
         _handle_getitem_node(node, node_name_to_values)
+        return
     # Add op to the graph
     op = str(node.target)
     fx_inputs, attributes, input_names, output_names = _get_inputs_and_attributes(node)
@@ -433,7 +436,7 @@ def _handle_call_function_node(
     if len(outputs) > 1:
         _set_shape_types(outputs, node.meta["val"], complex_to_float=False)
         node_name_to_values[node.name] = outputs
-    else:
+    elif outputs:
         _set_shape_type(outputs[0], node.meta["val"], complex_to_float=False)
         node_name_to_values[node.name] = outputs[0]
     ir_node = ir.Node(
@@ -987,6 +990,7 @@ def _translate_fx_graph(
     owned_graphs: Mapping[str, ir.Function],
     lower: Literal["at_conversion", "none"],
     registry: _registration.ONNXRegistry,
+    native_builder: _ir_builder.GraphBuilder,
 ) -> dict[str, ir.Value | Sequence[ir.Value]]:
     """Translate a submodule to an ONNX function.
 
@@ -1002,6 +1006,7 @@ def _translate_fx_graph(
         owned_graphs: The subgraphs owned by the current graph.
         lower: The lowering strategy to use.
         registry: The registry of all aten to ONNX decomposition functions.
+        native_builder: Builder sharing this export's inference context.
 
     Returns:
         A mapping of FX node names to their produced ONNX ``Value``.
@@ -1013,8 +1018,6 @@ def _translate_fx_graph(
     node_name_to_local_functions: dict[str, ir.Function] = {}
     constant_farm: dict[Any, ir.Value] = {}
     opset = registry.opset_version
-    graph = graph_like.graph if isinstance(graph_like, ir.Function) else graph_like
-    native_builder = _ir_builder.GraphBuilder(graph, opset=opset)
 
     for node in fx_graph.nodes:
         logger.debug(
@@ -1268,7 +1271,7 @@ def _prepare_exported_program_for_export(
         # recomputes their meta values. Keep the while_loop based decompositions so
         # that dynamic sequence lengths are not specialized to the example length.
         _capture_strategies.patch_dynamic_shape_rnn_decompositions(
-            exported_program.range_constraints
+            exported_program.range_constraints, exported_program.graph_module
         ),
     ):
         # Decompose the graph given the implemented torch ops in ONNX
@@ -1278,6 +1281,7 @@ def _prepare_exported_program_for_export(
 
         graph_module = exported_program.graph_module
         graph_module = _fx_passes.remove_assertion_nodes(graph_module)
+        _exporter_compat.postprocess_decomposed_graph(graph_module)
         # Reassign the graph module to save some runtime.
         exported_program._graph_module = graph_module
         return exported_program
@@ -1355,6 +1359,21 @@ def _exported_program_to_onnx_program(
     # A dictionary storing the translated subgraphs as ONNX functions made available to outer graphs
     # {<subgraph_scope>: {<subgraph_name>: <IR function>}}
     scoped_subgraphs: dict[str, dict[str, ir.Function]] = {}
+    native_root = _ir_builder.GraphBuilder(model.graph, opset=registry.opset_version)
+    # Inner functions are translated first. Reserve every captured shape's
+    # symbols before any graph can allocate an anonymous inference dimension.
+    captured_symbols: set[str] = set()
+    for module in exported_program.graph_module.modules():
+        if isinstance(module, torch.fx.GraphModule):
+            for node in module.graph.nodes:
+                for value in torch.utils._pytree.tree_leaves(node.meta.get("val")):
+                    if isinstance(value, torch.Tensor):
+                        captured_symbols.update(
+                            str(dim.node)
+                            for dim in value.shape
+                            if not isinstance(dim, int)
+                        )
+    native_root.reserve_symbol_names(captured_symbols)
     values = None
 
     # 1. Translate all nodes in all subgraphs and the main graph
@@ -1399,6 +1418,15 @@ def _exported_program_to_onnx_program(
             owned_graphs=owned_graphs,
             lower=lower,
             registry=registry,
+            native_builder=(
+                native_root
+                if graph_like is model.graph
+                else native_root.subgraph(
+                    graph_like.graph
+                    if isinstance(graph_like, ir.Function)
+                    else graph_like
+                )
+            ),
         )
 
     if name != "":
@@ -1427,10 +1455,7 @@ def _exported_program_to_onnx_program(
 
     for spec in itertools.chain(user_inputs, non_user_inputs):
         # Put the user inputs first and then the parameters/buffers
-        if (
-            isinstance(spec.arg, graph_signature.ConstantArgument)
-            and spec.arg.value is None
-        ):
+        if isinstance(spec.arg, graph_signature.ConstantArgument):
             logger.debug("Skipping constant argument %s", spec.arg)
             continue
         value_name = spec.arg.name

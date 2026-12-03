@@ -10,7 +10,7 @@ from collections.abc import Sequence
 import onnx_ir as ir
 import torch
 
-from torch_onnx._ir_builder import GraphBuilder, TranslationContext
+from torch_onnx._ir_builder import TranslationContext
 from torch_onnx._torchlib._torchlib_registry import onnx_impl
 from torch_onnx._torchlib.ops import (
     _promotion,
@@ -42,13 +42,13 @@ def _atleast_sequence(
     tensor_type = common_ops.require_sequence_type(op, self).elem_type
     tensor = ir.Value(name="atleast_tensor", type=tensor_type)
     body = ir.Graph([tensor], [], nodes=[], name="atleast_body")
-    local = GraphBuilder(body, opset=builder.opset)
+    local = builder.subgraph(body)
     local_op = TranslationContext(local)
     rank = local_op.Size(local_op.Shape(tensor))
 
     def branch(op: TranslationContext, name, shape=None, *, unsqueeze=False):
         graph = ir.Graph([], [], nodes=[], name=name)
-        sub = GraphBuilder(graph, opset=builder.opset)
+        sub = local.subgraph(graph)
         sub_op = TranslationContext(sub)
         if shape is None:
             result = sub_op.Identity(tensor)
@@ -148,11 +148,11 @@ def aten_hstack(
     first = aten_getitem(op, tensors, 0)
     rank_1d_or_less = op.Less(op.Size(op.Shape(first)), 2)
     then_branch = ir.Graph([], [], nodes=[], name="hstack_flatten")
-    local = GraphBuilder(then_branch, opset=builder.opset)
+    local = builder.subgraph(then_branch)
     local_op = TranslationContext(local)
     then_branch.outputs.append(local_op.Reshape(result, [-1]))
     else_branch = ir.Graph([], [], nodes=[], name="hstack_identity")
-    local = GraphBuilder(else_branch, opset=builder.opset)
+    local = builder.subgraph(else_branch)
     local_op = TranslationContext(local)
     else_branch.outputs.append(local_op.Identity(result))
     for branch in (then_branch, else_branch):
@@ -472,10 +472,9 @@ def aten_stack(
 ) -> ir.Value:
     """stack(Tensor[] tensors, int dim=0) -> Tensor"""
     tensors = _promotion.promote_sequence(op, tensors)
-    builder = op.builder
     if isinstance(tensors, Sequence):
         unsqueezed = [
-            op.Unsqueeze(t, builder.constant([dim], dtype=ir.DataType.INT64))
+            op.Unsqueeze(t, op.constant([dim], dtype=ir.DataType.INT64))
             for t in tensors
         ]
         return op.Concat(*unsqueezed, axis=dim)
@@ -490,7 +489,6 @@ def aten_stack(
 @onnx_impl(aten.tile.default)
 def aten_tile(op: TranslationContext, self: ir.Value, dims: Sequence[int]) -> ir.Value:
     """tile(Tensor self, int[] dims) -> Tensor"""
-    builder = op.builder
 
     self_rank = len(common_ops.require_shape(op, self))
     dims_rank = len(dims)
@@ -505,7 +503,7 @@ def aten_tile(op: TranslationContext, self: ir.Value, dims: Sequence[int]) -> ir
     elif diff < 0:
         # dims is longer than self.shape
         # pad self.shape with 1
-        exapnd_ones = builder.constant([1] * (-diff), dtype=ir.DataType.INT64)
+        exapnd_ones = op.constant([1] * (-diff), dtype=ir.DataType.INT64)
         self_shape = op.Shape(self)
         self_final_shape = op.Concat(exapnd_ones, self_shape, axis=0)
         self = op.Reshape(self, self_final_shape, allowzero=True)
@@ -518,7 +516,6 @@ def aten_unbind(
     op: TranslationContext, self: ir.Value, dim: int = 0
 ) -> Sequence[ir.Value] | ir.Value:
     """unbind.int(Tensor(a -> *) self, int dim=0) -> Tensor(a)[]"""
-    builder = op.builder
 
     num_outputs = common_ops.require_shape(op, self)[dim]
     if isinstance(num_outputs, int):
@@ -527,9 +524,9 @@ def aten_unbind(
             # Slice to get a single element at position i along dim
             sliced = op.Slice(
                 self,
-                builder.constant([i], dtype=ir.DataType.INT64),
-                builder.constant([i + 1], dtype=ir.DataType.INT64),
-                builder.constant([dim], dtype=ir.DataType.INT64),
+                op.constant([i], dtype=ir.DataType.INT64),
+                op.constant([i + 1], dtype=ir.DataType.INT64),
+                op.constant([dim], dtype=ir.DataType.INT64),
             )
             # Squeeze to remove the dimension of size 1
             squeezed = op.Squeeze(sliced, [dim])

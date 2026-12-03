@@ -308,24 +308,66 @@ def nextafter(op, x, y, source_dtype):
     return op.Where(op.Or(op.IsNaN(x), op.IsNaN(y)), op.Add(x, y), result)
 
 
-def erfc(op, x):
-    absolute = op.Abs(x)
+def log1p(op, x):
+    (x,), dtype = prepare(op, x)
+    rounded = op.Add(x, 1)
+    logarithm = op.Log(rounded)
+    correction = op.Div(op.Sub(op.Sub(rounded, 1), x), rounded)
+    result = op.Sub(logarithm, correction)
+    result = op.Where(op.Equal(rounded, 1), x, result)
+    result = op.Where(op.Or(op.Equal(x, -1), op.IsInf(x)), logarithm, result)
+    return finish(op, result, dtype)
+
+
+def _erfc_scaled_positive(op, absolute):
     small_x = op.Min(absolute, 8)
     large_x = op.Max(absolute, 8)
     medium = op.Div(
         polynomial(op, small_x, coef.ERFC_P), polynomial(op, small_x, coef.ERFC_Q)
     )
-    large = op.Div(
-        polynomial(op, large_x, coef.ERFC_R), polynomial(op, large_x, coef.ERFC_S)
+    inverse = op.Reciprocal(large_x)
+    large = op.Mul(
+        inverse,
+        op.Div(
+            polynomial(op, inverse, coef.ERFC_R[::-1]),
+            polynomial(op, inverse, coef.ERFC_S[::-1]),
+        ),
+    )
+    result = op.Where(op.Less(absolute, 8), medium, large)
+    return op.Where(op.IsInf(absolute), constant(op, 0, absolute), result)
+
+
+def erfc(op, x):
+    absolute = op.Abs(x)
+    scaled = _erfc_scaled_positive(op, absolute)
+    # Keep float32's exponential normal until the final product is rounded.
+    tail_x = (
+        absolute
+        if x.dtype == ir.DataType.DOUBLE
+        else op.Cast(absolute, to=ir.DataType.DOUBLE)
     )
     tail = op.Mul(
-        op.Exp(op.Neg(op.Mul(absolute, absolute))),
-        op.Where(op.Less(absolute, 8), medium, large),
+        op.Exp(op.Neg(op.Mul(tail_x, tail_x))),
+        op.cast_like(scaled, tail_x),
     )
+    tail = finish(op, tail, x.dtype)
     result = op.Where(
         op.Less(absolute, 1), op.Sub(constant(op, 1, x), op.Erf(absolute)), tail
     )
-    return op.Where(op.Less(x, 0), op.Sub(constant(op, 2, x), result), result)
+    result = op.Where(op.Less(x, 0), op.Sub(constant(op, 2, x), result), result)
+    return result
+
+
+def erfcx(op, x):
+    absolute = op.Abs(x)
+    scaled = _erfc_scaled_positive(op, absolute)
+    small = op.Mul(
+        op.Exp(op.Mul(absolute, absolute)),
+        op.Sub(constant(op, 1, x), op.Erf(absolute)),
+    )
+    positive = op.Where(op.Less(absolute, 1), small, scaled)
+    negative = op.Sub(op.Mul(op.Exp(op.Mul(x, x)), 2), positive)
+    return op.Where(op.Less(x, 0), negative, positive)
 
 
 def _any(op, mask):

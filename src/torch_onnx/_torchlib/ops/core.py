@@ -14,7 +14,7 @@ import torch
 
 from torch_onnx._ir_builder import TranslationContext
 from torch_onnx._torchlib._torchlib_registry import onnx_impl
-from torch_onnx._torchlib.ops import _promotion
+from torch_onnx._torchlib.ops import _promotion, _special_math
 from torch_onnx._torchlib.ops import common as common_ops
 
 aten = torch.ops.aten
@@ -234,22 +234,31 @@ def aten_atan2(op: TranslationContext, self: ir.Value, other: ir.Value) -> ir.Va
 def _atan2(
     op: TranslationContext, y: ir.Value, x: ir.Value, dtype: ir.DataType
 ) -> ir.Value:
-    slope = op.Div(y, x)
-    atan = op.Atan(slope)
-    zero = common_ops.constant(op, 0.0, dtype=dtype)
-    pi = common_ops.constant(op, math.pi, dtype=dtype)
-
-    second_third_quadrant = op.Where(
-        op.Greater(y, zero),
-        op.Add(atan, pi),
-        op.Sub(atan, pi),
+    (y, x), result_dtype = _special_math.prepare(op, y, x)
+    absolute_y, absolute_x = op.Abs(y), op.Abs(x)
+    largest, smallest = op.Max(absolute_y, absolute_x), op.Min(absolute_y, absolute_x)
+    ratio = op.Div(smallest, largest)
+    ratio = op.Where(op.Equal(largest, 0), op.cast_like(0, y), ratio)
+    ratio = op.Where(
+        op.And(op.IsInf(absolute_y), op.IsInf(absolute_x)),
+        op.cast_like(1, y),
+        ratio,
     )
-    result = op.Where(op.Less(x, zero), second_third_quadrant, atan)
-
-    # Map NaN to 0 to match PyTorch behavior
-    result = op.Where(op.IsNaN(result), zero, result)
-
-    return result
+    angle = op.Atan(ratio)
+    angle = op.Where(
+        op.Greater(absolute_y, absolute_x),
+        op.Sub(op.cast_like(math.pi / 2, y), angle),
+        angle,
+    )
+    # Reciprocal distinguishes -0 without requiring a newer-opset bit cast.
+    negative_x = op.Less(op.Reciprocal(x), 0)
+    negative_y = op.Less(op.Reciprocal(y), 0)
+    negative_x = op.Or(op.Less(x, 0), negative_x)
+    negative_y = op.Or(op.Less(y, 0), negative_y)
+    angle = op.Where(negative_x, op.Sub(op.cast_like(math.pi, y), angle), angle)
+    angle = op.Where(negative_y, op.Neg(angle), angle)
+    angle = op.Where(op.Or(op.IsNaN(x), op.IsNaN(y)), op.Add(x, y), angle)
+    return _special_math.finish(op, angle, result_dtype)
 
 
 @onnx_impl(aten.atanh.default)
@@ -1205,7 +1214,7 @@ def aten_log1p(op: TranslationContext, self: ir.Value) -> ir.Value:
     """log1p(Tensor self) -> Tensor"""
     (self,) = _promotion.promote(op, self, kind="INT_TO_FLOAT")
 
-    return op.Log(op.Add(self, 1.0))
+    return _special_math.log1p(op, self)
 
 
 @onnx_impl(aten.log2.default)
@@ -1882,6 +1891,11 @@ def aten_amax(
 ) -> ir.Value:
     """amax(Tensor self, int[1] dim=[], bool keepdim=False) -> Tensor"""
 
+    if self.dtype == ir.DataType.BOOL:
+        return op.Cast(
+            aten_amax(op, op.Cast(self, to=ir.DataType.INT64), dim, keepdim),
+            to=ir.DataType.BOOL,
+        )
     if dim is None:
         # dim defaults to the empty list in the aten schema, which means reduce every
         # dimension. noop_with_empty_axes keeps its default of 0, so ReduceMax without
@@ -1900,6 +1914,11 @@ def aten_amin(
 ) -> ir.Value:
     """amin(Tensor self, int[1] dim=[], bool keepdim=False) -> Tensor"""
 
+    if self.dtype == ir.DataType.BOOL:
+        return op.Cast(
+            aten_amin(op, op.Cast(self, to=ir.DataType.INT64), dim, keepdim),
+            to=ir.DataType.BOOL,
+        )
     if dim is None:
         # dim defaults to the empty list in the aten schema, which means reduce every
         # dimension. noop_with_empty_axes keeps its default of 0, so ReduceMin without
@@ -2632,7 +2651,7 @@ def aten_masked_scatter(
 def aten_max(op: TranslationContext, self: ir.Value) -> ir.Value:
     """max(Tensor self) -> Tensor"""
 
-    return op.ReduceMax(self, keepdims=False)
+    return aten_amax(op, self)
 
 
 @onnx_impl(aten.max.dim)
@@ -2641,6 +2660,11 @@ def aten_max_dim(
 ) -> tuple[ir.Value, ir.Value]:
     """max.dim(Tensor self, int dim, bool keepdim=False) -> (Tensor values, Tensor indices)"""
 
+    if self.dtype == ir.DataType.BOOL:
+        values, indices = aten_max_dim(
+            op, op.Cast(self, to=ir.DataType.INT64), dim, keepdim
+        )
+        return op.Cast(values, to=ir.DataType.BOOL), indices
     if len(common_ops.require_shape(op, self)) == 0:
         result = self
         indices = op.constant(0, dtype=ir.DataType.INT64)
@@ -2767,7 +2791,7 @@ def aten_mean_dim_complex(
 def aten_min(op: TranslationContext, self: ir.Value) -> ir.Value:
     """min(Tensor self) -> Tensor"""
 
-    return op.ReduceMin(self, keepdims=False)
+    return aten_amin(op, self)
 
 
 @onnx_impl(aten.min.dim)
@@ -2775,6 +2799,11 @@ def aten_min_dim(
     op: TranslationContext, self: ir.Value, dim: int, keepdim: bool = False
 ) -> tuple[ir.Value, ir.Value]:
     """min.dim(Tensor self, int dim, bool keepdim=False) -> (Tensor values, Tensor indices)"""
+    if self.dtype == ir.DataType.BOOL:
+        values, indices = aten_min_dim(
+            op, op.Cast(self, to=ir.DataType.INT64), dim, keepdim
+        )
+        return op.Cast(values, to=ir.DataType.BOOL), indices
     if len(common_ops.require_shape(op, self)) == 0:
         result = self
         indices = op.constant(0, dtype=ir.DataType.INT64)

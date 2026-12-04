@@ -5,7 +5,9 @@ Removed in 6dca9f63bc4975ac323044a440c2c7e5f8512408. Original helpers
 and comments are retained. The historical LessModel typo is corrected.
 """
 
+import pytest
 import torch
+from _common.export_checks import _compare
 from _common.runtime import RecoveredRuntimeHarness
 
 
@@ -128,3 +130,60 @@ class TestRecoveredHelpers(RecoveredRuntimeHarness):
                 return input <= 1
 
         self._test_compare_ops(LessOrEqualModel(), 1)
+
+
+@pytest.mark.parametrize("operation", [torch.amax, torch.amin, torch.max, torch.min])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bool])
+def test_full_reduction_default_dim(operation, dtype):
+    # pytorch/pytorch#207667 and #206829.
+    x = torch.tensor([[0, 1, 0], [1, 0, 0]], dtype=dtype)
+    _compare(operation, (x,))
+
+
+@pytest.mark.parametrize("operation", [torch.amax, torch.amin, torch.max, torch.min])
+def test_bool_reduction_dimension_and_indices(operation):
+    x = torch.tensor([[True, False, True], [False, False, True]])
+    _compare(lambda value: operation(value, dim=0), (x,))
+
+
+@pytest.mark.parametrize("shape", [(6,), (2, 3), (1, 2, 3)])
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64, torch.float32])
+def test_unique_consecutive_preserves_flattened_dtype(shape, dtype):
+    # pytorch/pytorch#206883.
+    x = torch.tensor([1, 1, 2, 2, 3, 3], dtype=dtype).reshape(shape)
+    _compare(torch.unique_consecutive, (x,))
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        lambda x: x.cumsum(0),
+        torch.sum,
+        torch.prod,
+        lambda x: x.amax(0),
+        lambda x: x.amin(0),
+        torch.nansum,
+        torch.cumulative_trapezoid,
+        torch.abs,
+    ],
+)
+def test_half_outputs_preserve_eager_dtype(operation):
+    # pytorch/pytorch#206830.
+    _compare(operation, (torch.tensor([1.0, 2.0, 3.0], dtype=torch.float16),))
+
+
+@pytest.mark.parametrize("operation", [torch.sum, torch.mean, torch.prod])
+def test_empty_full_reduction_rank_is_scalar(operation):
+    # pytorch/pytorch#207487 targets the retired frontend; verify the native path.
+    # ORT 1.32 incorrectly returns zero for empty ReduceMean; the reference
+    # evaluator preserves the ONNX NaN semantics and the scalar output rank.
+    _compare(operation, (torch.empty(0, 4),), reference=operation is torch.mean)
+
+
+@pytest.mark.parametrize("stable", [False, True])
+def test_sort_explicit_stable_overload(stable):
+    # pytorch/pytorch#206989.
+    _compare(
+        lambda x: torch.sort(x, stable=stable),
+        (torch.tensor([2.0, 1.0, 2.0, -1.0, 1.0]),),
+    )

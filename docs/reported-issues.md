@@ -8,6 +8,12 @@ report; this document does not claim that the upstream PyTorch issue is closed.
 
 Directed regressions live in `tests/exporter/test_reported_core_issues.py`,
 `test_reported_neural_issues.py` and `test_reported_optimizer_issues.py`.
+Additional fixtures live beside their operator domains in `tests/torchlib/`
+(pooling, reductions, interpolation, stochastic, math, special functions, and
+windows), with attention in `tests/compatibility/test_sdpa_input_ranks.py`.
+Graph naming and nested control-flow cases live in the exporter function-scope
+and control-flow suites. Shared execution comparisons are in
+`tests/_common/export_checks.py`.
 Tests check ONNX legality and eager execution, with optimization enabled and
 disabled. ONNX ReferenceEvaluator covers BF16 kernels and DOUBLE Atan that the
 local CPU runtime does not implement.
@@ -19,7 +25,26 @@ half-precision tolerance that still detects the original incorrect class count.
 
 | PyTorch issue | Standalone result |
 | --- | --- |
-| [206938](https://github.com/pytorch/pytorch/issues/206938), window factories | Register default/periodic overloads for Hann, Hamming, Blackman, Bartlett and Kaiser, including custom Hamming coefficients and Kaiser beta. Hamming uses PyTorch's 0.54/0.46 defaults. Cover zero/singleton lengths and dynamic native IR lengths. |
+| [207669](https://github.com/pytorch/pytorch/issues/207669), conditional inside a loop | Function domain imports already agree. The native fixture exposed a separate nested-scope SSA name collision; run the existing IR name-fix pass after final renaming, including unoptimized exports. |
+| [207668](https://github.com/pytorch/pytorch/issues/207668), input/parameter name collision | Already correct: input renaming disambiguates the initializer. Same-shaped input/weight numerical comparisons cover both optimization modes. |
+| [207667](https://github.com/pytorch/pytorch/issues/207667), omitted reduction dimensions | Already correct for `amax`/`amin`; directed full-reduction fixtures retain this spelling. |
+| [207666](https://github.com/pytorch/pytorch/issues/207666), pooling divisor override | Explicitly zero-pad complete windows, use native AveragePool, and rescale sums by the requested divisor. Cover 2D/3D, padding, ceil-mode boundary windows and dynamic spatial dimensions. |
+| [207487](https://github.com/pytorch/pytorch/issues/207487), legacy empty reduction rank | Retired frontend report; native empty sum/prod have scalar outputs and execute correctly. Empty mean has the correct scalar ONNX contract and reference NaN result; ORT 1.32 instead returns zero, a separate runtime limitation. |
+| [207085](https://github.com/pytorch/pytorch/issues/207085), repeated graph names | Named-input identity/no-op output fixtures already pass checker and execution. Final name normalization also protects nested graphs and caller-renamed outputs. |
+| [207084](https://github.com/pytorch/pytorch/issues/207084), sampling without replacement | Weighted Gumbel TopK replaces ONNX Multinomial only when replacement is false. Complete draws are permutations; with-replacement sampling retains the native operator. |
+| [207039](https://github.com/pytorch/pytorch/issues/207039), nonpositive SDPA scale | Absorb nonpositive scale into Q for native Attention and use a positive unit scale. Math SDPA retains the scale sign rather than taking the square root of a negative number. |
+| [207038](https://github.com/pytorch/pytorch/issues/207038), legacy Softplus threshold | Retired frontend report; the native beta=2/threshold=1 fixture already matches eager, including the branch boundary. |
+| [207037](https://github.com/pytorch/pytorch/issues/207037), legacy mixed circular padding | Retired frontend report; native crop-left/wrap-right fixture already preserves the original length and eager values. |
+| [207036](https://github.com/pytorch/pytorch/issues/207036), equal-head GQA | Accept equal positive head counts as the degenerate GQA case; retain divisibility and key/value consistency checks. |
+| [206989](https://github.com/pytorch/pytorch/issues/206989), explicit stable sort overload | Already registered for both stable spellings; directed numerical fixtures cover repeated floating values and both keyword values. |
+| [206988](https://github.com/pytorch/pytorch/issues/206988), old-opset reductions | Reported opsets 11-17 are outside the native exporter's declared 18+ support; no legacy version-conversion fix claimed. |
+| [206987](https://github.com/pytorch/pytorch/issues/206987), antialias resize scales | Preserve explicitly supplied spatial scale factors instead of reconstructing them from rounded output sizes. Retain native Resize and the antialias-specific boundary and cubic coefficients. |
+| [206932](https://github.com/pytorch/pytorch/issues/206932), legacy Boolean attention mask | Retired frontend/TensorRT report. Native mask dtype behavior is covered separately; no TensorRT or CUDA parser validation is claimed. |
+| [206916](https://github.com/pytorch/pytorch/issues/206916), tiny log1p/expm1 | Cancellation-safe lower-opset formulas preserve tiny inputs, signed zero, and domain boundaries. Native opset 29 operators remain preferred. Float32/64 lower-opset cases execute in ORT. |
+| [206883](https://github.com/pytorch/pytorch/issues/206883), flattened unique-consecutive metadata | Integer rank-1/2/3 fixtures already preserve dtype. Remove an obsolete integer-only guard so the same adjacent-equality algorithm also supports floating values. |
+| [206830](https://github.com/pytorch/pytorch/issues/206830), half output dtype | All eight reported float16 operations already retain eager dtype and execute correctly at opset 18. |
+| [206829](https://github.com/pytorch/pytorch/issues/206829), Boolean extrema | Reduce integer representations, then restore Boolean results. Dimensioned min/max retain correct first-occurrence indices. |
+| [206938](https://github.com/pytorch/pytorch/issues/206938), window factories | Default/periodic overloads already cover Hann, Hamming, Blackman, Bartlett and Kaiser. Add native HammingWindow-29 with configurable coefficients and precision-safe fallback for older schemas, double, half, and BF16; preserve PyTorch's 0.54/0.46 defaults. Cover zero/singleton lengths and dynamic native IR lengths. |
 | [206939](https://github.com/pytorch/pytorch/issues/206939), special functions | Native arithmetic lowerings cover all 14 reported ATen/prims functions at opset 18+, including incomplete gamma and Hurwitz zeta with tensor Loop state. Directed tests cover poles, tails, broadcasting and empty inputs. DOUBLE gamma/digamma use reference execution where ORT lacks Erf/Tan kernels; nextafter zero signs are checked against reference because ORT can fold signed zero away. |
 | [206940](https://github.com/pytorch/pytorch/issues/206940), Boolean operations | Boolean sort/argsort cast to INT64 for TopK and restore Boolean values. Stable ordering and non-stable permutations are covered. Boolean pow already promotes correctly; unsupported Boolean operators fail schema validation before writing a model. |
 | [206882](https://github.com/pytorch/pytorch/issues/206882), non-4D SDPA | Native math lowering accepts rank-2 and higher inputs, including 3D self/cross-attention, broadcast masks, dynamic shapes, and GQA on axis -3. Rank-4 inputs retain the fused Attention path at opset 23+. Regressions are in `tests/compatibility/test_sdpa_input_ranks.py`, also run by the PyTorch compatibility matrix. |
@@ -37,8 +62,8 @@ half-precision tolerance that still detects the original incorrect class count.
 | [206462](https://github.com/pytorch/pytorch/issues/206462), mixed stack | Already promotes input dtypes correctly; regression added. |
 | [206472](https://github.com/pytorch/pytorch/issues/206472), integer Conv | Already rejected during translation when the target schema does not permit the dtype; regression prevents invalid model emission. |
 | [206486](https://github.com/pytorch/pytorch/issues/206486), 8-bit MatMul | Already rejected for invalid schema types; valid int32 MatMul remains supported. |
-| [206539](https://github.com/pytorch/pytorch/issues/206539), erfc | Confirmed, remains open: `1 - Erf(x)` cancels to zero at float32 x=5, where eager returns about 1.54e-12. Both optimization modes reproduce it. |
-| [206626](https://github.com/pytorch/pytorch/issues/206626), atan2 | Remains open: special-value reproducers are strict expected failures. Retain the compact lowering while seeking an efficient implementation rather than adding many elementwise guards. |
+| [206539](https://github.com/pytorch/pytorch/issues/206539), erfc | Stable erfc/erfcx tail formulas avoid subtracting Erf from one. Half, float, and double reference regressions retain nonzero tails; finite float32 cases execute in ORT. PyTorch CPU has no half erfcx kernel, so that comparison remains unavailable. |
+| [206626](https://github.com/pytorch/pytorch/issues/206626), atan2 | Explicit IEEE special-value handling preserves NaNs, signed zeros, and infinite quadrants. Reference execution checks signs without weakening the oracle; finite float32 cases execute in ORT. ORT Where loses zero signs and CPU lacks double Atan. |
 | [206627](https://github.com/pytorch/pytorch/issues/206627), BatchNorm training | Training behavior already correct; directed regressions added. |
 | [206790](https://github.com/pytorch/pytorch/issues/206790), squeeze | Known non-unit axes return Identity; symbolic dimensions use a runtime condition. |
 | [206791](https://github.com/pytorch/pytorch/issues/206791), BF16 pool | Already rejected for target schemas lacking BF16; regression prevents invalid models. |

@@ -31,10 +31,14 @@ age:
   conversions.
 
 The development-schema authority is ONNX main
-[`622adf94d4e720142950aa8178f7357d52e63db0`](https://github.com/onnx/onnx/commit/622adf94d4e720142950aa8178f7357d52e63db0).
-Released ONNX 1.23.2 has schemas through 28. The available November 2 weekly
-advertises 29 but lacks most of the new 29 operators; use the pinned source build
-for the complete development-schema tests. ONNX IR 1.1.0 is required because the
+[`c9f94508378c75654df858143beda2464543f763`](https://github.com/onnx/onnx/commit/c9f94508378c75654df858143beda2464543f763).
+Released ONNX 1.23.2 has schemas through 28. Public Linux
+`onnx-weekly==1.24.0.dev20261130` advertises 29 but still resolves HammingWindow
+to version 17. The development-schema job uses that pinned wheel without compiling ONNX.
+Only native HammingWindow-29 numerical tests skip until a wheel contains that
+schema; the other development-operator checks remain enabled.
+The optional-operator job retains its verified weekly wheel.
+ONNX IR 1.1.0 is required because the
 newer schemas include datatype names absent from older IR releases.
 
 | Target | Native graph generation and focused coverage |
@@ -52,6 +56,14 @@ contribution semantics. BitCast only supports equal element widths; resizing or
 repacking a `view(dtype)` is not implemented. New stateful attention/convolution,
 packed quantization, and grouped matmul schemas do not imply new PyTorch operator
 translations. General recognition of a schema is not exhaustive PyTorch coverage.
+
+Hamming windows use native `HammingWindow-29` for float32 when the installed
+schema provides `alpha` and `beta`. Older schemas retain the explicit PyTorch
+coefficient formula rather than HammingWindow-17's different defaults. Double
+outputs retain double arithmetic because the native ONNX function computes in
+float32; half and bfloat16 retain ATen's rounding after each arithmetic step.
+Zero- and one-element windows are emitted directly. All four functional ATen
+Hamming overloads are supported; `torch.export` specializes their integer length.
 
 ## Validation and runtime boundaries
 

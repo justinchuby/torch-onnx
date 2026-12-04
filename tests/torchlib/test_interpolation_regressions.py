@@ -5,7 +5,10 @@ Removed in 6dca9f63bc4975ac323044a440c2c7e5f8512408. Preserve original
 inputs/sizes/scales and run the formerly disabled 1D/3D linear cases.
 """
 
+import pytest
 import torch
+import torch.nn.functional as F
+from _common.export_checks import _compare
 from _common.runtime import RecoveredRuntimeHarness
 
 
@@ -124,3 +127,16 @@ class TestRecoveredInterpolation(RecoveredRuntimeHarness):
             additional_test_inputs=[(torch.randn(1, 2, 5, 6), torch.randn(7, 9))],
         )
         self.run_test(MyModel(), (x, y), remained_onnx_input_idx=[0])
+
+
+@pytest.mark.parametrize("mode", ["bilinear", "bicubic"])
+@pytest.mark.parametrize("optimize", [False, True])
+def test_antialias_preserves_requested_scale_factor(mode, optimize):
+    # pytorch/pytorch#206987.
+    _compare(
+        lambda value: F.interpolate(
+            value, scale_factor=1.7, mode=mode, align_corners=False, antialias=True
+        ),
+        (torch.arange(16.0).reshape(1, 1, 4, 4),),
+        optimize=optimize,
+    )

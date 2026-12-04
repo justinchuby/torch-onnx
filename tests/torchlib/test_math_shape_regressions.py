@@ -6,6 +6,8 @@ order/dimension matrices and inputs with the standalone runtime harness.
 """
 
 import torch
+import torch.nn.functional as F
+from _common.export_checks import _compare
 from _common.runtime import RecoveredRuntimeHarness
 
 
@@ -200,3 +202,19 @@ class TestRecoveredMathShapes(RecoveredRuntimeHarness):
             dynamic_axes={"x": [0, 1]},
             additional_test_inputs=[torch.ones(3, 5, dtype=torch.int64)],
         )
+
+
+def test_softplus_threshold_is_not_discarded():
+    # pytorch/pytorch#207038.
+    _compare(
+        lambda x: F.softplus(x, beta=2.0, threshold=1.0),
+        (torch.tensor([-1.0, 0.25, 0.5, 1.0, 3.0]),),
+    )
+
+
+def test_circular_padding_crops_before_wrapping():
+    # pytorch/pytorch#207037.
+    _compare(
+        lambda x: F.pad(x, (-1, 1), mode="circular"),
+        (torch.tensor([[[1.0, 2.0, 3.0, 4.0]]]),),
+    )

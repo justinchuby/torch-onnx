@@ -8,6 +8,7 @@ import functools
 import math
 from typing import TYPE_CHECKING
 
+import onnx
 import onnx_ir as ir
 import torch
 
@@ -856,11 +857,79 @@ def aten_hamming_window(
     pin_memory: bool = False,
 ) -> ir.Value:
     dtype = _window_dtype(dtype)
+    if isinstance(window_length, int) and window_length <= 1:
+        if window_length < 0:
+            raise ValueError(
+                f"hamming_window requires a nonnegative length, got {window_length}. "
+                "Pass window_length >= 0."
+            )
+        return op.constant([1] * window_length, dtype=dtype)
+    if (
+        op.builder.opset >= 29
+        and dtype == ir.DataType.FLOAT
+        and isinstance(window_length, int)
+    ):
+        try:
+            schema = op.builder._get_schema("HammingWindow", "", op.builder.opset)
+        except onnx.defs.SchemaError:
+            schema = None
+        if schema is not None and {"alpha", "beta"} <= schema.attributes.keys():
+            return op.HammingWindow(
+                window_length,
+                periodic=int(periodic),
+                alpha=alpha,
+                beta=beta,
+                output_datatype=dtype,
+            )
+    if dtype in (ir.DataType.FLOAT16, ir.DataType.BFLOAT16):
+        # ATen rounds each in-place step, not just the final window.
+        def rounded(value):
+            return op.Cast(op.Cast(value, to=dtype), to=ir.DataType.FLOAT)
+
+        positions = rounded(
+            op.Cast(op.Range(0, window_length, 1), to=ir.DataType.FLOAT)
+        )
+        if isinstance(window_length, int):
+            denominator = window_length if periodic else window_length - 1
+        else:
+            denominator = window_length if periodic else op.Sub(window_length, 1)
+        if isinstance(denominator, int):
+            increment = math.tau / max(denominator, 1)
+        else:
+            increment = op.Div(
+                math.tau, op.Cast(op.Max(denominator, 1), to=ir.DataType.FLOAT)
+            )
+        if isinstance(increment, float):
+            increment = op.constant(increment, dtype=ir.DataType.FLOAT)
+        phase = rounded(op.Mul(positions, rounded(increment)))
+        cosine = rounded(op.Cos(phase))
+        result = op.Add(
+            rounded(
+                op.Mul(cosine, rounded(op.constant(-beta, dtype=ir.DataType.FLOAT)))
+            ),
+            rounded(op.constant(alpha, dtype=ir.DataType.FLOAT)),
+            output_types=[ir.TensorType(ir.DataType.FLOAT)],
+        )
+        return _finish_window(op, result, window_length, dtype)
     work_dtype = (
         ir.DataType.DOUBLE if dtype == ir.DataType.DOUBLE else ir.DataType.FLOAT
     )
-    phase = _window_phase(op, window_length, periodic, work_dtype)
-    result = op.Sub(op.constant(alpha, dtype=phase.dtype), op.Mul(op.Cos(phase), beta))
+    positions = op.Cast(op.Range(0, window_length, 1), to=work_dtype)
+    if isinstance(window_length, int):
+        denominator = window_length if periodic else window_length - 1
+        increment = op.constant(math.tau / max(denominator, 1), dtype=work_dtype)
+    else:
+        denominator = window_length if periodic else op.Sub(window_length, 1)
+        increment = op.Div(
+            op.constant(math.tau, dtype=work_dtype),
+            op.Cast(op.Max(denominator, 1), to=work_dtype),
+        )
+    phase = op.Mul(positions, increment)
+    result = op.Sub(
+        op.constant(alpha, dtype=work_dtype),
+        op.Mul(op.Cos(phase), op.constant(beta, dtype=work_dtype)),
+        output_types=[ir.TensorType(work_dtype)],
+    )
     return _finish_window(op, result, window_length, dtype)
 
 
@@ -1277,6 +1346,39 @@ def aten_multinomial(
     replacement: bool = False,
 ) -> ir.Value:
     """multinomial(Tensor self, int num_samples, bool replacement=False, *, Generator? generator=None) -> Tensor"""
+    if not replacement:
+        shape = common_ops.require_shape(op, self)
+        if isinstance(shape[-1], int) and num_samples > shape[-1]:
+            raise ValueError(
+                f"multinomial without replacement requested {num_samples} samples "
+                f"from {shape[-1]} categories. Reduce num_samples or use replacement=True."
+            )
+        # Gumbel top-k samples weighted categories without replacement, unlike
+        # ONNX Multinomial, which always samples with replacement.
+        dtype = (
+            ir.DataType.DOUBLE
+            if self.dtype == ir.DataType.DOUBLE
+            else ir.DataType.FLOAT
+        )
+        probabilities = op.Cast(self, to=dtype)
+        uniform = op.RandomUniformLike(
+            probabilities,
+            low=1.1754943508222875e-38,
+            high=1.0,
+            dtype=dtype,
+            output_types=[ir.TensorType(dtype)],
+        )
+        scores = op.Sub(op.Log(probabilities), op.Log(op.Neg(op.Log(uniform))))
+        _, indices = op.TopK(
+            scores,
+            [num_samples],
+            axis=-1,
+            largest=1,
+            sorted=1,
+            outputs=2,
+            output_types=[ir.TensorType(dtype), ir.TensorType(ir.DataType.INT64)],
+        )
+        return indices
     # ONNX Multinomial doesn't support 1D input
     if len(common_ops.require_shape(op, self)) == 1:
         unsqueezed_input = op.Unsqueeze(self, [0])

@@ -7,8 +7,11 @@ The missing-Embedding-attribute fixture uses ordinary native model export.
 
 import onnx
 import onnx_ir as ir
+import pytest
 import torch
+import torch.nn.functional as F
 from _common.assertions import assert_program_outputs, assert_program_roundtrip
+from _common.export_checks import _compare
 
 import torch_onnx
 
@@ -296,3 +299,36 @@ def test_local_function_subset_of_predefined_attributes():
     _check_roundtrip_and_optimize(
         program, model, [(x,), (-x,), (torch.randn(2, 3, generator=generator),)]
     )
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+def test_input_name_does_not_shadow_parameter(optimize):
+    # pytorch/pytorch#207668: same-shaped parameters make this silently numerical.
+    model = torch.nn.Sequential(torch.nn.Linear(3, 2, bias=False)).eval()
+    x = torch.arange(6.0).reshape(2, 3)
+    program = torch_onnx.export(
+        model, (x,), input_names=["0.weight"], optimize=optimize, verbose=False
+    )
+    try:
+        onnx.checker.check_model(program.model_proto, full_check=True)
+        assert not set(v.name for v in program.model.graph.inputs).intersection(
+            program.model.graph.initializers
+        )
+        torch.testing.assert_close(program(x)[0], model(x))
+    finally:
+        program.release()
+
+
+@pytest.mark.parametrize(
+    "function",
+    [
+        lambda x: x,
+        lambda x: x.contiguous(),
+        torch.conj,
+        torch.positive,
+        lambda x: F.dropout(x, training=False),
+    ],
+)
+def test_identity_output_does_not_redefine_named_input(function):
+    # pytorch/pytorch#207085.
+    _compare(function, (torch.ones(2, 3),), input_names=["x"])

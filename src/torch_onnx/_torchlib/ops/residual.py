@@ -1156,10 +1156,6 @@ def aten_unique_consecutive(
     dim: int | None = None,
 ) -> tuple[ir.Value, ir.Value, ir.Value]:
     """unique_consecutive(Tensor self, bool return_inverse=False, bool return_counts=False, int? dim=None) -> (Tensor, Tensor, Tensor)"""
-    if x.dtype not in {ir.DataType.INT64, ir.DataType.INT32}:
-        raise ValueError(
-            "unique_consecutive not implemented for other type than int32, int64"
-        )
     self_input = x
     rank_x = len(common_ops.require_shape(op, x))
 
@@ -1175,8 +1171,6 @@ def aten_unique_consecutive(
                 f"Not implemented for x={x!r} with rank={rank_x} and dim={dim}."
             )
 
-    # Hopefully this will never be equal to the first value of the tensor x
-    # ideally we could do differently but with a higher cost
     # Compare only adjacent elements; an explicit first mask avoids a sentinel collision.
     lag = op.Slice(x, zero64, minus_one, zero64)
     tail = op.Slice(x, [1], op.Shape(x))

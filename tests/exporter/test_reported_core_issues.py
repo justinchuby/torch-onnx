@@ -152,11 +152,6 @@ def test_float64_python_constants_are_materialized_without_narrowing(kind, optim
 
 @pytest.mark.parametrize("optimize", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="Known atan2 special-value mismatch; avoid expanding the default elementwise graph",
-)
 def test_atan2_signed_zeros_infinities_and_nan(dtype, optimize):
     # pytorch/pytorch#206626: test every pairing, including both signed zeros.
     values = torch.tensor(
@@ -168,7 +163,8 @@ def test_atan2_signed_zeros_infinities_and_nan(dtype, optimize):
         (y.contiguous(), x.contiguous()),
         optimize=optimize,
         exact=False,
-        reference=dtype == torch.float64,  # ORT CPU has no Atan(double) kernel.
+        # ORT Where loses zero signs; CPU also has no Atan(double) kernel.
+        reference=True,
     )
 
 

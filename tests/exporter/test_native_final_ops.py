@@ -1002,11 +1002,19 @@ class TestNativeCutover(common_utils.TestCase):
                     continue
                 with self.subTest(module=path.name, line=node.lineno):
                     if isinstance(node, ast.FunctionDef):
+                        # Local callbacks capture op or receive a subgraph builder.
+                        if node not in tree.body:
+                            continue
                         if (
                             path.name == "factories.py"
                             and node.name == "_int64_arange_float_length_capability"
                         ):
                             self.assertEqual(node.args.args, [])
+                            continue
+                        if path.name == "factories.py" and node.name == "_window_dtype":
+                            self.assertEqual(
+                                [arg.arg for arg in node.args.args], ["dtype"]
+                            )
                             continue
                         self.assertTrue(node.args.args, node.name)
                         self.assertEqual(node.args.args[0].arg, "op", node.name)

@@ -63,6 +63,7 @@ jobs:
       - name: Install package and pinned development schemas
         env:
           CMAKE_BUILD_PARALLEL_LEVEL: "2"
+          CMAKE_ARGS: "-DONNX_USE_PROTOBUF_SHARED_LIBS=ON"
         run: |
           pip install -r requirements-dev.txt -e .
           sudo apt-get update

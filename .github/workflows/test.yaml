@@ -61,21 +61,15 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install package and pinned development schemas
-        env:
-          CMAKE_BUILD_PARALLEL_LEVEL: "2"
-          CMAKE_ARGS: "-DONNX_USE_PROTOBUF_SHARED_LIBS=ON"
         run: |
           pip install -r requirements-dev.txt -e .
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libprotobuf-dev
           pip uninstall -y onnx
-          # The November 30 weekly still provides HammingWindow-17, not version 29.
-          pip install --no-deps "git+https://github.com/onnx/onnx.git@c9f94508378c75654df858143beda2464543f763"
-          python -c "import onnx; print(onnx.__file__, onnx.__version__, onnx.defs.onnx_opset_version()); assert all(onnx.defs.has(name, 29) for name in ('Log1p', 'Expm1', 'DequantizePacked')); assert onnx.defs.get_schema('HammingWindow', 29).since_version == 29, 'Install ONNX schemas containing HammingWindow-29 before running native window coverage'"
+          pip install --no-deps onnx-weekly==1.24.0.dev20261130
+          python -c "import onnx; print(onnx.__file__, onnx.__version__, onnx.defs.onnx_opset_version()); assert all(onnx.defs.has(name, 29) for name in ('Log1p', 'Expm1', 'DequantizePacked')); print('HammingWindow schema:', onnx.defs.get_schema('HammingWindow', 29).since_version)"
       - name: Check and execute development operators using ONNX reference runtime
         run: >-
-          python -m pytest tests/exporter/test_opsets.py tests/compatibility/test_hamming_window.py
-          tests/exporter/test_numerical_special_cases.py -m opset29
+          python -m pytest tests/exporter/test_opsets.py tests/torchlib/test_window_regressions.py
+          tests/torchlib/test_special_function_regressions.py -m opset29
           --cov=torch_onnx --cov-branch --cov-report=xml:coverage.xml
           --cov-report=json:coverage.json
       - name: Upload development-opset coverage

@@ -7,9 +7,13 @@ PyTorch nightly does not necessarily reproduce here. Links identify the original
 report; this document does not claim that the upstream PyTorch issue is closed.
 
 Directed regressions live in `tests/exporter/test_reported_core_issues.py`,
-`test_reported_neural_issues.py`, `test_reported_optimizer_issues.py`,
-`test_recent_onnx_issues.py`, and `test_numerical_special_cases.py`.
-Window coverage is in `tests/compatibility/test_hamming_window.py`.
+`test_reported_neural_issues.py` and `test_reported_optimizer_issues.py`.
+Additional fixtures live beside their operator domains in `tests/torchlib/`
+(pooling, reductions, interpolation, stochastic, math, special functions, and
+windows), with attention in `tests/compatibility/test_sdpa_input_ranks.py`.
+Graph naming and nested control-flow cases live in the exporter function-scope
+and control-flow suites. Shared execution comparisons are in
+`tests/_common/export_checks.py`.
 Tests check ONNX legality and eager execution, with optimization enabled and
 disabled. ONNX ReferenceEvaluator covers BF16 kernels and DOUBLE Atan that the
 local CPU runtime does not implement.

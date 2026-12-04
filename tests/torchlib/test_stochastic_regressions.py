@@ -8,8 +8,11 @@ Original and serialized programs must retain actual randomness; distribution
 argument validation remains enabled.
 """
 
+import numpy as np
 import onnx
+import pytest
 import torch
+from _common.export_checks import _Function
 from _common.runtime import RecoveredRuntimeHarness
 
 import torch_onnx
@@ -113,3 +116,25 @@ class TestRecoveredStochastic(RecoveredRuntimeHarness):
             torch.testing.assert_close(ratio, eager_ratio, rtol=0.01, atol=0.01)
             kept = values != 0
             torch.testing.assert_close(values[kept], x[kept] * 2, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("rank", [1, 2])
+def test_multinomial_without_replacement_has_unique_indices(rank):
+    # pytorch/pytorch#207084: no probabilistic oracle; each complete draw is a permutation.
+    p = torch.ones((4,) if rank == 1 else (3, 4))
+    program = torch_onnx.export(
+        _Function(lambda x: torch.multinomial(x, 4, replacement=False)).eval(),
+        (p,),
+        verbose=False,
+        optimize=False,
+        opset_version=18,
+    )
+    try:
+        onnx.checker.check_model(program.model_proto, full_check=True)
+        for _ in range(10):
+            actual = program(p)[0].numpy()
+            np.testing.assert_array_equal(
+                np.sort(actual, axis=-1), np.broadcast_to(np.arange(4), actual.shape)
+            )
+    finally:
+        program.release()

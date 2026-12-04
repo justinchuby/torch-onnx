@@ -9,6 +9,7 @@ test_loop_nested, test_loop_transpose and test_if_view.
 import pytest
 import torch
 from _common.assertions import assert_program_outputs, export_and_assert
+from _common.export_checks import _compare
 
 
 @pytest.mark.parametrize("length", [1, 3, 7])
@@ -106,3 +107,18 @@ def test_if_view(predicate):
             ),
         ],
     )
+
+
+def test_conditional_inside_loop_keeps_function_opsets_consistent():
+    # pytorch/pytorch#207669.
+    def function(x):
+        def condition(i, acc):
+            return i.sum() < 2
+
+        def body(i, acc):
+            step = torch.cond(i.sum() < 1, lambda u: u * 2.0, lambda u: u + 1.0, (acc,))
+            return i + 1, step
+
+        return torch.while_loop(condition, body, (torch.zeros(1), x))
+
+    _compare(function, (torch.arange(6.0).reshape(2, 3),))

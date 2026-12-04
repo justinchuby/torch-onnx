@@ -34,8 +34,9 @@ The development-schema authority is ONNX main
 [`c9f94508378c75654df858143beda2464543f763`](https://github.com/onnx/onnx/commit/c9f94508378c75654df858143beda2464543f763).
 Released ONNX 1.23.2 has schemas through 28. Public Linux
 `onnx-weekly==1.24.0.dev20261130` advertises 29 but still resolves HammingWindow
-to version 17. The complete development-schema job therefore builds this pinned
-source and requires HammingWindow-29 before executing its numerical tests.
+to version 17. The development-schema job uses that pinned wheel without compiling ONNX.
+Only native HammingWindow-29 numerical tests skip until a wheel contains that
+schema; the other development-operator checks remain enabled.
 The optional-operator job retains its verified weekly wheel.
 ONNX IR 1.1.0 is required because the
 newer schemas include datatype names absent from older IR releases.

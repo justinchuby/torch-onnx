@@ -5,6 +5,7 @@ import onnx_ir as ir
 import pytest
 import torch
 import torch.nn.functional as F
+from _common.export_checks import _compare
 
 import torch_onnx
 
@@ -209,4 +210,36 @@ def test_3d_attention_matches_onnx_reference(opset, mask_kind):
     program = _check(model, args, opset=opset)
     torch.testing.assert_close(
         program.call_reference(*args)[0], model(*args), rtol=2e-4, atol=2e-5
+    )
+
+
+@pytest.mark.parametrize("scale", [0.0, -0.5])
+@pytest.mark.parametrize("optimize", [False, True])
+@pytest.mark.parametrize("opset,rank", [(18, 4), (23, 4), (23, 3)])
+def test_attention_nonpositive_scale(scale, optimize, opset, rank):
+    # pytorch/pytorch#207039.
+    q = torch.tensor([[[[1.0, 0.0]]]])
+    k = torch.tensor([[[[2.0, 0.0], [0.0, 1.0]]]])
+    v = torch.tensor([[[[1.0, 0.0], [0.0, 1.0]]]])
+    if rank == 3:
+        q, k, v = (value.squeeze(0) for value in (q, k, v))
+    _compare(
+        lambda a, b, c: F.scaled_dot_product_attention(a, b, c, scale=scale),
+        (q, k, v),
+        opset=opset,
+        optimize=optimize,
+    )
+
+
+def test_attention_gqa_equal_heads():
+    # pytorch/pytorch#207036.
+    generator = torch.Generator().manual_seed(207036)
+    args = tuple(
+        torch.randn(shape, generator=generator)
+        for shape in [(1, 2, 3, 4), (1, 2, 5, 4), (1, 2, 5, 3)]
+    )
+    _compare(
+        lambda q, k, v: F.scaled_dot_product_attention(q, k, v, enable_gqa=True),
+        args,
+        opset=23,
     )

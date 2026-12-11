@@ -25,6 +25,42 @@ from torch_onnx._torchlib.ops import embedding, recurrent, residual
 class TestNativeRecurrentResidualOps(common_utils.TestCase):
     hw_classification = HardwareClassification.CPU
 
+    def test_bfloat_rnn_custom_translation_retains_precedence(self, device):
+        target = torch.ops.aten.rnn_tanh.input
+        calls = []
+
+        def custom(
+            op,
+            input,
+            hx,
+            params,
+            has_biases,
+            num_layers,
+            dropout,
+            train,
+            bidirectional,
+            batch_first,
+        ):
+            calls.append(input.dtype)
+            return op.Identity(input), op.Identity(hx)
+
+        torch_onnx.register_custom_translation(target, custom)
+        try:
+            model = torch.nn.RNN(3, 3, dtype=torch.bfloat16).to(device).eval()
+            x = torch.ones(5, 2, 3, dtype=torch.bfloat16, device=device)
+            hx = torch.ones(1, 2, 3, dtype=torch.bfloat16, device=device)
+            program = torch_onnx.export(model, (x, hx), opset_version=18, verbose=False)
+            try:
+                self.assertEqual(calls, [ir.DataType.BFLOAT16])
+                onnx.checker.check_model(program.model_proto, full_check=True)
+                self.assertTrue(
+                    all(node.op_type == "Identity" for node in program.model.graph)
+                )
+            finally:
+                program.release()
+        finally:
+            torch_onnx.unregister_custom_translation(target)
+
     @common_utils.parametrize("kind", ["tanh", "relu"])
     @common_utils.parametrize("bidirectional", [False, True])
     def test_native_rnn_symbolic_sequence(self, device, kind, bidirectional):

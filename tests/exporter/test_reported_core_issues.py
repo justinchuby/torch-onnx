@@ -44,10 +44,15 @@ def test_pow_mixed_dtype_preserves_fractional_result(
 def test_one_sided_clamp_preserves_unbounded_infinity(bound, spelling, optimize):
     # pytorch/pytorch#208608.
     if spelling == "clamp":
-        function = lambda x: torch.clamp(x, **{bound: 0.0})
+
+        def function(x):
+            return torch.clamp(x, **{bound: 0.0})
     else:
         value = torch.tensor(0.0) if spelling == "tensor" else 0.0
-        function = lambda x: getattr(torch, "clamp_" + bound)(x, value)
+
+        def function(x):
+            return getattr(torch, "clamp_" + bound)(x, value)
+
     _export_and_compare(
         function,
         (torch.tensor([-float("inf"), -1.0, 1.0, float("inf"), float("nan")]),),
@@ -101,9 +106,12 @@ def test_as_strided_rejects_reads_outside_visible_dense_input(offset):
         )
 
 
-def test_named_dynamic_shape_does_not_silently_specialize_python_control_flow():
+@pytest.mark.parametrize("kind", ["loop", "branch"])
+def test_named_dynamic_shape_does_not_silently_specialize_python_control_flow(kind):
     # pytorch/pytorch#208445.
     def function(x):
+        if kind == "branch":
+            return x.sin() if x.shape[0] > 2 else x.cos()
         result = x[0]
         for index in range(1, x.shape[0]):
             result = result + x[index]

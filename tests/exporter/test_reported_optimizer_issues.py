@@ -22,9 +22,10 @@ from torch_onnx import _optimization
 def test_static_covering_scatter_rewrite_requires_replacement(reduction):
     a = np.array([1.0, 5.0, -3.0], dtype=np.float32)
     b = np.array([10.0, 2.0, -4.0], dtype=np.float32)
-    info = lambda name: onnx.helper.make_tensor_value_info(
-        name, onnx.TensorProto.FLOAT, [3]
-    )
+
+    def info(name):
+        return onnx.helper.make_tensor_value_info(name, onnx.TensorProto.FLOAT, [3])
+
     graph = onnx.helper.make_graph(
         [
             onnx.helper.make_node(

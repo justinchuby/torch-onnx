@@ -3896,7 +3896,8 @@ def aten_as_strided(
         and all(value > 0 for value in static_size)
     ):
         end = offset + sum(
-            (length - 1) * step for length, step in zip(static_size, static_stride)
+            (length - 1) * step
+            for length, step in zip(static_size, static_stride, strict=True)
         )
         if offset < base_offset or end >= base_offset + math.prod(static_shape):
             raise NotImplementedError(

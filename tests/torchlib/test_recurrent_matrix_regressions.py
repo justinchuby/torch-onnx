@@ -68,6 +68,36 @@ def test_native_rnn_static_capture(nonlinearity, bidirectional, bias, batch_firs
         program.release()
 
 
+@pytest.mark.parametrize("nonlinearity", ["tanh", "relu"])
+def test_rnn_bfloat16_keeps_existing_tensor_decomposition(nonlinearity):
+    import ml_dtypes
+    import onnx
+    from onnx.reference import ReferenceEvaluator
+
+    import torch_onnx
+
+    model = torch.nn.RNN(3, 4, nonlinearity=nonlinearity, dtype=torch.bfloat16).eval()
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.fill_(0.125)
+    x = torch.arange(30, dtype=torch.bfloat16).reshape(5, 2, 3) / 8
+    hx = torch.full((1, 2, 4), 0.25, dtype=torch.bfloat16)
+    program = torch_onnx.export(model, (x, hx), opset_version=18, verbose=False)
+    try:
+        onnx.checker.check_model(program.model_proto, full_check=True)
+        assert all(node.op_type != "RNN" for node in program.model.graph)
+        feeds = {
+            value.name: tensor.float().numpy().astype(ml_dtypes.bfloat16)
+            for value, tensor in zip(program.model.graph.inputs, (x, hx), strict=True)
+        }
+        actual = ReferenceEvaluator(program.model_proto).run(None, feeds)
+        for value, expected in zip(actual, model(x, hx), strict=True):
+            result = torch.from_numpy(value.astype(np.float32)).to(torch.bfloat16)
+            torch.testing.assert_close(result, expected)
+    finally:
+        program.release()
+
+
 class _MaskedRecurrence(torch.nn.Module):
     def __init__(self, source, kind, packed):
         super().__init__()

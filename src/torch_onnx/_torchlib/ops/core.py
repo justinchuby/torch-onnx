@@ -999,13 +999,7 @@ def aten_frac(op: TranslationContext, self: ir.Value) -> ir.Value:
     """
 
     # https://pytorch.org/docs/stable/generated/torch.frac.html
-    return op.Sub(
-        self,
-        op.Mul(
-            op.Floor(op.Abs(self)),
-            op.Sign(self),
-        ),
-    )
+    return op.Sub(self, aten_trunc(op, self))
 
 
 @onnx_impl((aten.ge.Tensor, aten.ge.Scalar, aten.greater_equal.Tensor))
@@ -1789,7 +1783,8 @@ def aten_trunc(op: TranslationContext, self: ir.Value) -> ir.Value:
     """trunc(Tensor self) -> Tensor"""
     if common_ops.require_dtype(op, self).is_integer():
         return op.Identity(self)
-    return op.Mul(op.Floor(op.Abs(self)), op.Sign(self))
+    rounded = op.Mul(_floating_unary(op, "Floor", op.Abs(self)), op.Sign(self))
+    return op.Where(op.Or(op.Equal(self, 0), op.IsNaN(self)), self, rounded)
 
 
 @onnx_impl(math.trunc)

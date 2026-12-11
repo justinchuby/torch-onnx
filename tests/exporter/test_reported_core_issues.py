@@ -106,6 +106,35 @@ def test_as_strided_rejects_reads_outside_visible_dense_input(offset):
         )
 
 
+@pytest.mark.parametrize("optimize", [False, True])
+def test_as_strided_dynamic_offset_has_no_runtime_index_guards(optimize):
+    class Model(torch.nn.Module):
+        def forward(self, x, offset: int):
+            return torch.as_strided(x, (2,), (1,), offset)
+
+    x = torch.arange(8.0)
+    program = torch_onnx.export(
+        Model().eval(),
+        (x, 1),
+        opset_version=18,
+        optimize=optimize,
+        verbose=False,
+        dynamic_shapes=(
+            {0: torch.export.Dim("width", min=4, max=12)},
+            torch.export.Dim.DYNAMIC,
+        ),
+    )
+    try:
+        onnx.checker.check_model(program.model_proto, full_check=True)
+        assert not {"Less", "Where", "GreaterOrEqual"} & {
+            node.op_type for node in program.model.graph
+        }
+        for offset in (0, 2):
+            torch.testing.assert_close(program(x, offset)[0], Model()(x, offset))
+    finally:
+        program.release()
+
+
 @pytest.mark.parametrize("kind", ["loop", "branch"])
 def test_named_dynamic_shape_does_not_silently_specialize_python_control_flow(kind):
     # pytorch/pytorch#208445.

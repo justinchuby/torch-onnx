@@ -6,7 +6,6 @@ index/update tensors and in-place computations; use torch.cond for control flow.
 """
 
 import onnx
-import onnxruntime as ort
 import pytest
 import torch
 from _common.export_checks import _Function
@@ -16,17 +15,28 @@ import torch_onnx
 
 
 @pytest.mark.parametrize(
-    "operation", ["gather", "index_select", "scatter", "index_add", "index_copy"]
+    "operation",
+    [
+        "gather",
+        "index_select",
+        "scatter",
+        "scatter_value",
+        "scatter_add",
+        "index_add",
+        "index_copy",
+    ],
 )
 @pytest.mark.parametrize("optimize", [False, True])
 @pytest.mark.parametrize("dim", [0, -1])
-def test_nonnegative_index_contract_survives_export(operation, optimize, dim):
-    # pytorch/pytorch#208609: these operations do not implement Python wrapping.
+def test_valid_indices_export_without_runtime_validation(operation, optimize, dim):
+    # pytorch/pytorch#208609: assume valid indices, without runtime error emulation.
     def function(x, index):
         if operation in ("gather", "index_select"):
             return getattr(torch, operation)(x, dim, index)
         if operation == "scatter":
             return x.scatter(dim, index, torch.tensor([10.0, 20.0]))
+        if operation == "scatter_value":
+            return x.scatter(dim, index, 10.0)
         return getattr(x, operation)(dim, index, torch.tensor([10.0, 20.0]))
 
     model = _Function(function).eval()
@@ -41,22 +51,15 @@ def test_nonnegative_index_contract_survives_export(operation, optimize, dim):
     )
     try:
         onnx.checker.check_model(program.model_proto, full_check=True)
+        assert not {"Less", "Where", "GreaterOrEqual"} & {
+            node.op_type for node in program.model.graph
+        }
         for width in (5, 7):
             value = torch.arange(width, dtype=torch.float32)
             for index in (valid, torch.tensor([width - 1, 1])):
                 torch.testing.assert_close(
                     program(value, index)[0], model(value, index)
                 )
-            for invalid in (torch.tensor([-1, 0]), torch.tensor([width, 0])):
-                with pytest.raises((IndexError, RuntimeError)):
-                    model(value, invalid)
-                with pytest.raises(
-                    (
-                        ort.capi.onnxruntime_pybind11_state.InvalidArgument,
-                        ort.capi.onnxruntime_pybind11_state.Fail,
-                    )
-                ):
-                    program(value, invalid)
     finally:
         program.release()
 

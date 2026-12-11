@@ -2324,7 +2324,6 @@ def aten_gather(
         index = op.Unsqueeze(index, [0])
 
     index = op.Cast(index, to=ir.DataType.INT64)
-    index = _nonnegative_index(op, self, dim, index)
     result = op.GatherElements(self, index, axis=dim)
 
     if is_scalar_index:
@@ -2547,38 +2546,12 @@ def aten_index_select(
     # Index may be a scalar. Reshape it to a rank 1 tensor.
     index = op.Reshape(index, op.constant([-1], dtype=ir.DataType.INT64))
     index = op.Cast(index, to=ir.DataType.INT64)
-    index = _nonnegative_index(op, self, dim, index)
     result = op.Gather(self, index, axis=dim)
 
     if self_is_scalar:
         result = op.Squeeze(result)
 
     return result
-
-
-def _nonnegative_index(
-    op: TranslationContext, self: ir.Value, dim: int, index: ir.Value
-) -> ir.Value:
-    """Keep PyTorch's invalid negative indices out of ONNX's wrapping interval."""
-    if index.const_value is not None:
-        if np.any(index.const_value.numpy() < 0):
-            raise ValueError(
-                "This indexing operation requires nonnegative indices. "
-                "Use indices in [0, input.size(dim)) rather than negative indices."
-            )
-        return index
-    axis = dim % len(common_ops.require_shape(op, self))
-    size = common_ops.require_shape(op, self)[axis]
-    dtype = common_ops.require_dtype(op, index)
-    bound = (
-        op.constant(size, dtype=dtype)
-        if isinstance(size, int)
-        else op.CastLike(
-            op.Squeeze(op.Shape(self, start=axis, end=axis + 1), [0]), index
-        )
-    )
-    # The axis size is outside ONNX Gather/Scatter's valid index interval.
-    return op.Where(op.Less(index, op.constant(0, dtype=dtype)), bound, index)
 
 
 @onnx_impl(aten.index_add.default)
@@ -2597,7 +2570,6 @@ def aten_index_add(
         scalar = True
     else:
         scalar = False
-    index = _nonnegative_index(op, self, dim, index)
     shape = [1] * rank
     shape[dim % rank] = -1
     index = op.Expand(op.Reshape(index, shape), op.Shape(source))
@@ -2622,7 +2594,6 @@ def aten_index_copy(
     if scalar:
         self, source = op.Reshape(self, [1]), op.Reshape(source, [1])
         rank = 1
-    index = _nonnegative_index(op, self, dim, index)
     shape = [1] * rank
     shape[dim % rank] = -1
     index = op.Expand(op.Reshape(index, shape), op.Shape(source))
@@ -3063,7 +3034,6 @@ def aten_scatter_src(
         index = op.Unsqueeze(index, [0])
     if len(common_ops.require_shape(op, src)) == 0:
         src = op.Unsqueeze(src, [0])
-    index = _nonnegative_index(op, self, dim, index)
     return op.ScatterElements(self, index, src, axis=dim)
 
 
@@ -3081,7 +3051,6 @@ def aten_scatter_value(
         index = op.Unsqueeze(index, [0])
     scalar_tensor = ir.tensor([value], dtype=self.dtype)
     src = op.ConstantOfShape(op.Shape(index), value=scalar_tensor)
-    index = _nonnegative_index(op, self, dim, index)
     return op.ScatterElements(self, index, src, axis=dim)
 
 
@@ -3098,7 +3067,6 @@ def aten_scatter_add(
     # PyTorch consumes only src's prefix bounded by index; ONNX requires equal shapes.
     rank = len(common_ops.require_shape(op, index))
     src = op.Slice(src, [0] * rank, op.Shape(index))
-    index = _nonnegative_index(op, self, dim, index)
     return op.ScatterElements(self, index, src, axis=dim, reduction="add")
 
 
@@ -3908,7 +3876,6 @@ def aten_as_strided(
     if base_offset:
         indices = op.Sub(indices, base_offset)
     self_flatten = op.Reshape(storage, [-1])
-    indices = _nonnegative_index(op, self_flatten, 0, indices)
     return op.Gather(self_flatten, indices)
 
 

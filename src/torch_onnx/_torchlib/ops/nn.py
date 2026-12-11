@@ -205,14 +205,9 @@ def aten_scaled_dot_product_attention_23(
     if enable_gqa:
         key, value = _attention_repeat_kv_for_group_query(op, query, key, value)
 
-    if attn_mask is None:
-        return _aten_scaled_dot_product_attention_no_mask_onnx(
-            op, query, key, value, scale_value, dropout_p
-        )
+    from torch_onnx._torchlib.ops import neural
 
-    return _aten_scaled_dot_product_attention_float_mask_onnx(
-        op, query, key, value, attn_mask, scale_value, dropout_p
-    )
+    return neural._attention(op, query, key, value, attn_mask, scale_value, dropout_p)
 
 
 def _attention_repeat_kv_for_group_query(
@@ -355,7 +350,7 @@ def _aten_scaled_dot_product_attention_no_mask_onnx(
         op.MatMul(query_scaled, key_transposed_scaled),
         axis=-1,
     )
-    attn_weight, _ = op.Dropout(attn_weight, dropout_p, outputs=2)
+    attn_weight, _ = op.Dropout(attn_weight, dropout_p, True, outputs=2)
     return op.MatMul(attn_weight, value)
 
 
@@ -399,5 +394,5 @@ def _aten_scaled_dot_product_attention_float_mask_onnx(
         ),
         axis=-1,
     )
-    attn_weight, _ = op.Dropout(attn_weight, dropout_p, outputs=2)
+    attn_weight, _ = op.Dropout(attn_weight, dropout_p, True, outputs=2)
     return op.MatMul(attn_weight, value)

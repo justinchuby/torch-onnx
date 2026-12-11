@@ -135,9 +135,20 @@ def _compare_tensors(
     if torch.is_complex(expected):
         expected = torch.view_as_real(expected)
     abs_diff = torch.abs(expected - actual)
+    same_nonfinite = (torch.isnan(expected) & torch.isnan(actual)) | (
+        expected == actual
+    )
+    abs_diff = torch.where(same_nonfinite, 0, abs_diff)
+    abs_diff = torch.nan_to_num(
+        abs_diff, nan=math.inf, posinf=math.inf, neginf=math.inf
+    )
     eps = 1e-7
     normalizer = torch.abs(expected) + eps
     rel_diff = abs_diff / normalizer
+    rel_diff = torch.nan_to_num(
+        rel_diff, nan=math.inf, posinf=math.inf, neginf=math.inf
+    )
+    rel_diff = torch.where(same_nonfinite, 0, rel_diff)
 
     max_absolute_difference = abs_diff.max().item()
     max_relative_difference = rel_diff.max().item()

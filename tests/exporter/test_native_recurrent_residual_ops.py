@@ -25,6 +25,72 @@ from torch_onnx._torchlib.ops import embedding, recurrent, residual
 class TestNativeRecurrentResidualOps(common_utils.TestCase):
     hw_classification = HardwareClassification.CPU
 
+    @common_utils.parametrize("kind", ["tanh", "relu"])
+    @common_utils.parametrize("bidirectional", [False, True])
+    def test_native_rnn_symbolic_sequence(self, device, kind, bidirectional):
+        module = (
+            torch.nn.RNN(
+                3,
+                4,
+                nonlinearity=kind,
+                num_layers=2,
+                bidirectional=bidirectional,
+            )
+            .to(device)
+            .eval()
+        )
+        hx = torch.randn(4 if bidirectional else 2, 2, 4, device=device)
+        params = [parameter.detach() for parameter in module.parameters()]
+        for length in (1, 7):
+            x = torch.randn(length, 2, 3, device=device)
+            expected = module(x, hx)
+
+            def function(op, a, initial, *weights):
+                initial.shape = ir.Shape(hx.shape)
+                for value, parameter in zip(weights, params, strict=True):
+                    value.shape = ir.Shape(parameter.shape)
+                impl = (
+                    recurrent.aten_rnn_tanh
+                    if kind == "tanh"
+                    else recurrent.aten_rnn_relu
+                )
+                return impl(
+                    op, a, initial, weights, True, 2, 0.0, False, bidirectional, False
+                )
+
+            actual = _evaluate(function, (x, hx, *params), expected, runtime=True)
+            for value, reference in zip(actual, expected, strict=True):
+                torch.testing.assert_close(value, reference, rtol=2e-5, atol=1e-6)
+
+    def test_projected_lstm_rejection_is_actionable(self, device):
+        module = torch.nn.LSTM(4, 5, proj_size=2).to(device).eval()
+        with self.assertRaisesRegex(torch.onnx.OnnxExporterError, "proj_size=0"):
+            torch_onnx.export(
+                module,
+                (torch.randn(3, 2, 4, device=device),),
+                opset_version=18,
+                verbose=False,
+            )
+
+    @common_utils.parametrize("dtype", [torch.float32, torch.float64])
+    def test_softmax_explicit_dtype_is_applied_before_compute(self, device, dtype):
+        x = torch.tensor(
+            [1.5, -2.25, 3.125, 0.5],
+            dtype=(torch.float64 if dtype == torch.float32 else torch.float32),
+            device=device,
+        )
+        target = ir.DataType.FLOAT if dtype == torch.float32 else ir.DataType.DOUBLE
+
+        def function(op, value):
+            result = residual.aten_softmax(op, value, 0, target)
+            self.assertEqual(result.producer().op_type, "Softmax")
+            self.assertEqual(result.producer().inputs[0].producer().op_type, "Cast")
+            self.assertEqual(result.producer().inputs[0].dtype, target)
+            return result
+
+        expected = torch.softmax(x, dim=0, dtype=dtype)
+        torch.testing.assert_close(_evaluate(function, (x,), expected), expected)
+
     @common_utils.parametrize("kind", ["GRU", "LSTM"])
     @common_utils.parametrize("bias", [False, True])
     @common_utils.parametrize("layers", [1, 2])

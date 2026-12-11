@@ -7,6 +7,7 @@ symbolic, including reverse directions and every layer's initial/final states.
 """
 
 import numpy as np
+import pytest
 import torch
 from _common.runtime import RecoveredRuntimeHarness
 from test_recurrent_model_regressions import (
@@ -17,6 +18,54 @@ from test_recurrent_model_regressions import (
 )
 from torch.testing._internal import common_utils
 from torch.utils import _pytree
+
+
+def test_dynamic_native_rnn_does_not_silently_specialize_sequence_axis():
+    # pytorch/pytorch#208446.
+    import torch_onnx
+
+    model = torch.nn.RNN(4, 3).eval()
+    with pytest.raises(torch_onnx.errors.TorchExportError, match="sequence"):
+        torch_onnx.export(
+            model,
+            (torch.randn(5, 2, 4),),
+            opset_version=18,
+            verbose=False,
+            dynamic_shapes=({0: torch.export.Dim("sequence", min=1, max=16)},),
+        )
+
+
+@pytest.mark.parametrize("nonlinearity", ["tanh", "relu"])
+@pytest.mark.parametrize("bidirectional", [False, True])
+@pytest.mark.parametrize("bias", [False, True])
+@pytest.mark.parametrize("batch_first", [False, True])
+def test_native_rnn_static_capture(nonlinearity, bidirectional, bias, batch_first):
+    import onnx
+
+    import torch_onnx
+
+    model = torch.nn.RNN(
+        4,
+        3,
+        num_layers=2,
+        nonlinearity=nonlinearity,
+        bidirectional=bidirectional,
+        bias=bias,
+        batch_first=batch_first,
+    ).eval()
+    x = torch.randn((2, 5, 4) if batch_first else (5, 2, 4))
+    hx = torch.randn(4 if bidirectional else 2, 2, 3)
+    program = torch_onnx.export(model, (x, hx), opset_version=18, verbose=False)
+    try:
+        onnx.checker.check_model(program.model_proto, full_check=True)
+        assert sum(node.op_type == "RNN" for node in program.model.graph) == 2
+        for value in (x, x + 0.5):
+            for actual, expected in zip(
+                program(value, hx), model(value, hx), strict=True
+            ):
+                torch.testing.assert_close(actual, expected, rtol=2e-5, atol=1e-6)
+    finally:
+        program.release()
 
 
 class _MaskedRecurrence(torch.nn.Module):

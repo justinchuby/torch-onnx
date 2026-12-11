@@ -7,8 +7,32 @@ and comments are retained. The historical LessModel typo is corrected.
 
 import pytest
 import torch
-from _common.export_checks import _compare
+from _common.export_checks import _compare, _Function
 from _common.runtime import RecoveredRuntimeHarness
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+def test_empty_mean_keeps_native_graph_and_reference_nan(optimize):
+    # pytorch/pytorch#208431: ORT 1.32 returns zero, unlike the ONNX reference.
+    import onnx
+    from onnx.reference import ReferenceEvaluator
+
+    import torch_onnx
+
+    x = torch.empty(0, 3)
+    model = _Function(lambda x: x.mean(0)).eval()
+    program = torch_onnx.export(
+        model, (x,), opset_version=18, optimize=optimize, verbose=False
+    )
+    try:
+        onnx.checker.check_model(program.model_proto, full_check=True)
+        assert any(node.op_type == "ReduceMean" for node in program.model.graph)
+        actual = ReferenceEvaluator(program.model_proto).run(
+            None, {program.model.graph.inputs[0].name: x.numpy()}
+        )[0]
+        torch.testing.assert_close(torch.from_numpy(actual), model(x), equal_nan=True)
+    finally:
+        program.release()
 
 
 class TestRecoveredHelpers(RecoveredRuntimeHarness):

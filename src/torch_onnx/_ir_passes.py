@@ -19,6 +19,10 @@ logger = logging.getLogger(__name__)
 
 
 def rename_inputs(model: ir.Model, new_names: Sequence[str]) -> None:
+    if "" in new_names:
+        raise ValueError(
+            "Input names must be non-empty. Supply a non-empty name for every named input."
+        )
     unique_names = frozenset(new_names)
     if len(unique_names) != len(new_names):
         seen = set()
@@ -36,6 +40,10 @@ def rename_inputs(model: ir.Model, new_names: Sequence[str]) -> None:
 
 
 def rename_outputs(model: ir.Model, new_names: Sequence[str]) -> None:
+    if "" in new_names:
+        raise ValueError(
+            "Output names must be non-empty. Supply a non-empty name for every named output."
+        )
     unique_names = frozenset(new_names)
     if len(unique_names) != len(new_names):
         seen = set()

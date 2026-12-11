@@ -12,6 +12,7 @@ import pathlib
 from typing import TYPE_CHECKING, Any
 
 import torch
+from torch.utils import _pytree
 
 from torch_onnx import _capture_flags as _flags
 from torch_onnx import _torch_compat
@@ -188,6 +189,13 @@ class TorchExportStrictStrategy(CaptureStrategy):
                     prefer_deferred_runtime_asserts_over_guards=_flags.PREFER_DEFERRED_RUNTIME_ASSERTS_OVER_GUARDS,
                 )
             except torch._dynamo.exc.UserError as exc:
+                # Named dimensions describe a caller contract, not a hint that
+                # may be narrowed or specialized to make capture succeed.
+                if any(
+                    isinstance(dim, torch.export.Dim)
+                    for dim in _pytree.tree_leaves(dynamic_shapes)
+                ):
+                    raise
                 # Refine the dynamic shapes based on the suggested fixes.
                 try:
                     new_shapes = torch.export.dynamic_shapes.refine_dynamic_shapes_from_suggested_fixes(
@@ -244,6 +252,11 @@ class TorchExportNonStrictStrategy(CaptureStrategy):
                     prefer_deferred_runtime_asserts_over_guards=_flags.PREFER_DEFERRED_RUNTIME_ASSERTS_OVER_GUARDS,
                 )
             except torch._dynamo.exc.UserError as exc:
+                if any(
+                    isinstance(dim, torch.export.Dim)
+                    for dim in _pytree.tree_leaves(dynamic_shapes)
+                ):
+                    raise
                 # Refine the dynamic shapes based on the suggested fixes.
                 try:
                     new_shapes = torch.export.dynamic_shapes.refine_dynamic_shapes_from_suggested_fixes(

@@ -15,6 +15,122 @@ from onnx.reference import ReferenceEvaluator
 import torch_onnx
 
 
+@pytest.mark.parametrize("optimize", [False, True])
+@pytest.mark.parametrize(
+    "base_dtype,exponent_dtype",
+    [
+        (torch.int32, torch.float32),
+        (torch.float32, torch.float64),
+    ],
+)
+def test_pow_mixed_dtype_preserves_fractional_result(
+    base_dtype, exponent_dtype, optimize
+):
+    # pytorch/pytorch#208951.
+    _export_and_compare(
+        torch.pow,
+        (
+            torch.tensor([2, 3, 4], dtype=base_dtype),
+            torch.tensor([1.5, 2, 0.5], dtype=exponent_dtype),
+        ),
+        optimize=optimize,
+        exact=False,
+    )
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+@pytest.mark.parametrize("bound", ["min", "max"])
+@pytest.mark.parametrize("spelling", ["clamp", "scalar", "tensor"])
+def test_one_sided_clamp_preserves_unbounded_infinity(bound, spelling, optimize):
+    # pytorch/pytorch#208608.
+    if spelling == "clamp":
+        function = lambda x: torch.clamp(x, **{bound: 0.0})
+    else:
+        value = torch.tensor(0.0) if spelling == "tensor" else 0.0
+        function = lambda x: getattr(torch, "clamp_" + bound)(x, value)
+    _export_and_compare(
+        function,
+        (torch.tensor([-float("inf"), -1.0, 1.0, float("inf"), float("nan")]),),
+        optimize=optimize,
+    )
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+def test_negative_integer_scalar_power_is_rejected(optimize):
+    # pytorch/pytorch#208519.
+    with pytest.raises(torch.onnx.OnnxExporterError, match="negative integer"):
+        torch_onnx.export(
+            _Model(lambda x: torch.pow(x, -1)).eval(),
+            (torch.tensor([2, 3]),),
+            opset_version=18,
+            optimize=optimize,
+            verbose=False,
+        )
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+@pytest.mark.parametrize("offset", [None, 0, 2])
+def test_as_strided_uses_transposed_storage_order(optimize, offset):
+    # pytorch/pytorch#208949.
+    x = torch.arange(20.0).reshape(4, 5).t()
+    _export_and_compare(
+        lambda value: torch.as_strided(value, (2, 3), (1, 4), offset),
+        (x,),
+        optimize=optimize,
+    )
+
+
+def test_as_strided_rejects_unavailable_input_storage_holes():
+    with pytest.raises(torch.onnx.OnnxExporterError, match="storage holes"):
+        torch_onnx.export(
+            _Model(lambda x: torch.as_strided(x, (2, 2), (1, 2))).eval(),
+            (torch.arange(12.0).reshape(3, 4)[:, 1:3],),
+            opset_version=18,
+            verbose=False,
+        )
+
+
+@pytest.mark.parametrize("offset", [0, 4])
+def test_as_strided_rejects_reads_outside_visible_dense_input(offset):
+    with pytest.raises(torch.onnx.OnnxExporterError, match="outside the visible"):
+        torch_onnx.export(
+            _Model(lambda x: torch.as_strided(x, (4,), (1,), offset)).eval(),
+            (torch.arange(10.0)[2:6],),
+            opset_version=18,
+            verbose=False,
+        )
+
+
+def test_named_dynamic_shape_does_not_silently_specialize_python_control_flow():
+    # pytorch/pytorch#208445.
+    def function(x):
+        result = x[0]
+        for index in range(1, x.shape[0]):
+            result = result + x[index]
+        return result
+
+    with pytest.raises(torch_onnx.errors.TorchExportError, match="batch"):
+        torch_onnx.export(
+            _Model(function).eval(),
+            (torch.ones(2, 3),),
+            verbose=False,
+            dynamic_shapes=(({0: torch.export.Dim("batch", min=1, max=8)},),),
+        )
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("optimize", [False, True])
+def test_softmax_dtype_controls_computation(dtype, optimize):
+    # pytorch/pytorch#208565.
+    input_dtype = torch.float64 if dtype == torch.float32 else torch.float32
+    _export_and_compare(
+        lambda x: torch.softmax(x, dim=0, dtype=dtype),
+        (torch.tensor([1.5, -2.25, 3.125, 0.5], dtype=input_dtype),),
+        optimize=optimize,
+        exact=False,
+    )
+
+
 class _Model(torch.nn.Module):
     def __init__(self, function):
         super().__init__()

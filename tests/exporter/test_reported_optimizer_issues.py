@@ -15,6 +15,82 @@ import torch
 from onnx.reference import ReferenceEvaluator
 
 import torch_onnx
+from torch_onnx import _optimization
+
+
+@pytest.mark.parametrize("reduction", ["none", "add", "mul", "min", "max"])
+def test_static_covering_scatter_rewrite_requires_replacement(reduction):
+    a = np.array([1.0, 5.0, -3.0], dtype=np.float32)
+    b = np.array([10.0, 2.0, -4.0], dtype=np.float32)
+    info = lambda name: onnx.helper.make_tensor_value_info(
+        name, onnx.TensorProto.FLOAT, [3]
+    )
+    graph = onnx.helper.make_graph(
+        [
+            onnx.helper.make_node(
+                "ScatterND", ["a", "indices", "b"], ["out"], reduction=reduction
+            )
+        ],
+        "covering_scatter",
+        [info("a"), info("b")],
+        [info("out")],
+        [
+            onnx.numpy_helper.from_array(
+                np.arange(3, dtype=np.int64).reshape(3, 1), name="indices"
+            )
+        ],
+    )
+    model = ir.from_proto(
+        onnx.helper.make_model(
+            graph, ir_version=10, opset_imports=[onnx.helper.make_opsetid("", 18)]
+        )
+    )
+    expected = {
+        "none": lambda: b,
+        "add": lambda: a + b,
+        "mul": lambda: a * b,
+        "min": lambda: np.minimum(a, b),
+        "max": lambda: np.maximum(a, b),
+    }[reduction]()
+    for _ in range(2):
+        model = _optimization.optimize(model)
+        proto = ir.to_proto(model)
+        onnx.checker.check_model(proto, full_check=True)
+        actual = ReferenceEvaluator(proto).run(None, {"a": a, "b": b})[0]
+        np.testing.assert_array_equal(actual, expected)
+    assert any(node.op_type == "ScatterND" for node in model.graph) is (
+        reduction != "none"
+    )
+
+
+@pytest.mark.parametrize("operation", ["index_add", "index_put"])
+@pytest.mark.parametrize("optimize", [False, True, "explicit"])
+@pytest.mark.parametrize("indices", [[0, 1, 2], [2, 0, 1], [0, 0, 2]])
+def test_accumulating_covering_scatter_retains_base(operation, optimize, indices):
+    # pytorch/pytorch#208429.
+    from _common.export_checks import _Function
+
+    index = torch.tensor(indices)
+
+    def function(a, b):
+        if operation == "index_add":
+            return a.index_add(0, index, b, alpha=2)
+        return a.index_put((index,), b, accumulate=True)
+
+    model = _Function(function).eval()
+    a, b = torch.tensor([1.0, 2.0, 3.0]), torch.tensor([10.0, 20.0, 30.0])
+    program = torch_onnx.export(
+        model, (a, b), opset_version=18, optimize=optimize is True, verbose=False
+    )
+    try:
+        if optimize == "explicit":
+            program.optimize()
+            program.optimize()
+        onnx.checker.check_model(program.model_proto, full_check=True)
+        for base in (a, a + 5):
+            torch.testing.assert_close(program(base, b)[0], model(base, b))
+    finally:
+        program.release()
 
 
 class _Model(torch.nn.Module):

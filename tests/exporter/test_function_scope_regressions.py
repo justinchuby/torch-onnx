@@ -16,6 +16,19 @@ from _common.export_checks import _compare
 import torch_onnx
 
 
+@pytest.mark.parametrize("argument", ["input_names", "output_names"])
+def test_empty_public_value_name_is_rejected(argument):
+    # pytorch/pytorch#208224 (closed upstream, independently reproduced here).
+    with pytest.raises(ValueError, match="non-empty"):
+        torch_onnx.export(
+            torch.nn.ReLU().eval(),
+            (torch.ones(2),),
+            **{argument: [""]},
+            opset_version=18,
+            verbose=False,
+        )
+
+
 @torch.no_grad()
 def _check_roundtrip_and_optimize(program, reference, examples):
     assert_program_roundtrip(

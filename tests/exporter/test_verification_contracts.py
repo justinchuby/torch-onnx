@@ -5,9 +5,55 @@ from unittest import mock
 
 import pytest
 import torch
+from onnxscript import opset18 as op
 
 import torch_onnx
 from torch_onnx import _verification
+
+
+@pytest.mark.parametrize(
+    "expected,actual",
+    [
+        (1.0, float("nan")),
+        (float("nan"), 1.0),
+        (float("inf"), -float("inf")),
+        (float("inf"), 1.0),
+    ],
+)
+def test_nonfinite_mismatch_never_reports_nan_difference(expected, actual):
+    # pytorch/pytorch#208223: NaN >= threshold is false.
+    info = _verification.VerificationInfo.from_tensors("output", expected, actual)
+    assert info.max_abs_diff == math.inf
+    assert info.max_rel_diff == math.inf
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
+def test_matching_nonfinite_values_have_zero_difference(value):
+    info = _verification.VerificationInfo.from_tensors("output", value, value)
+    assert info.max_abs_diff == 0
+    assert info.max_rel_diff == 0
+
+
+def test_export_verification_reports_nan_mismatch_as_failure(capsys, caplog):
+    class Model(torch.nn.Module):
+        def forward(self, x):
+            return -x
+
+    def incorrect_neg(x):
+        return op.Mul(x, float("nan"))
+
+    program = torch_onnx.export(
+        Model().eval(),
+        (torch.ones(2),),
+        opset_version=18,
+        verify=True,
+        custom_translation_table={torch.ops.aten.neg.default: incorrect_neg},
+    )
+    try:
+        assert "Verify output accuracy... [FAIL]" in capsys.readouterr().out
+        assert "large absolute difference of inf" in caplog.text
+    finally:
+        program.release()
 
 
 @pytest.mark.parametrize(

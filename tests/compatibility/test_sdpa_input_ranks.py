@@ -5,9 +5,82 @@ import onnx_ir as ir
 import pytest
 import torch
 import torch.nn.functional as F
-from _common.export_checks import _compare
+from _common.export_checks import _compare, _Function
 
 import torch_onnx
+
+
+@pytest.mark.parametrize("opset", [18, 23])
+@pytest.mark.parametrize("optimize", [False, True])
+def test_sdpa_dropout_probability_is_active_in_eval(opset, optimize):
+    # pytorch/pytorch#208520: SDPA dropout is independent of Module.training.
+    q = torch.zeros(1, 1, 16, 2)
+    k = torch.zeros_like(q)
+    v = torch.eye(16).reshape(1, 1, 16, 16)
+    model = _Function(
+        lambda q, k, v: F.scaled_dot_product_attention(q, k, v, dropout_p=0.3)
+    ).eval()
+    program = torch_onnx.export(
+        model, (q, k, v), opset_version=opset, optimize=optimize, verbose=False
+    )
+    try:
+        onnx.checker.check_model(program.model_proto, full_check=True)
+        from onnx.reference import ReferenceEvaluator
+
+        dropout = next(
+            node for node in program.model.graph if node.op_type == "Dropout"
+        )
+        assert dropout.inputs[2].const_value.numpy().item() is True
+        # ORT 1.32's inference optimizer removes this training-mode Dropout.
+        actual = torch.from_numpy(
+            ReferenceEvaluator(program.model_proto).run(
+                None,
+                {
+                    value.name: tensor.numpy()
+                    for value, tensor in zip(
+                        program.model.graph.inputs, (q, k, v), strict=True
+                    )
+                },
+            )[0]
+        )
+        # Identity values expose individual Bernoulli attention weights. Every
+        # sample must be zero or the inverse-keep-probability scaled weight.
+        kept = torch.full_like(actual, 1 / (16 * 0.7))
+        assert torch.all((actual == 0) | torch.isclose(actual, kept))
+    finally:
+        program.release()
+
+
+@pytest.mark.parametrize("opset", [18, 23])
+@pytest.mark.parametrize("optimize", [False, True])
+@pytest.mark.parametrize("floating", [False, True])
+def test_attention_fully_masked_rows_are_zero(opset, optimize, floating):
+    # pytorch/pytorch#208567: preserve unmasked rows in the same graph.
+    generator = torch.Generator().manual_seed(208567)
+    args = tuple(torch.randn(1, 2, 3, 4, generator=generator) for _ in range(3))
+    mask = torch.tensor(
+        [[False, False, False], [True, False, True], [True, True, True]]
+    )
+    if floating:
+        mask = torch.where(mask, 0.0, -float("inf"))
+    _compare(
+        lambda q, k, v, m: F.scaled_dot_product_attention(q, k, v, attn_mask=m),
+        (*args, mask),
+        opset=opset,
+        optimize=optimize,
+    )
+
+
+@pytest.mark.parametrize("opset", [18, 23])
+@pytest.mark.parametrize("optimize", [False, True])
+def test_attention_dropout_is_training_even_in_eval(opset, optimize):
+    # pytorch/pytorch#208520: dropout_p=1 has an exact, nonprobabilistic oracle.
+    _compare(
+        lambda q, k, v: F.scaled_dot_product_attention(q, k, v, dropout_p=1.0),
+        (torch.ones(1, 2, 3, 4),) * 3,
+        opset=opset,
+        optimize=optimize,
+    )
 
 
 class Attention(torch.nn.Module):

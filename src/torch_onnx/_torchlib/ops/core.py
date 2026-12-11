@@ -595,6 +595,10 @@ def aten_clamp(
     if max_tensor is not None:
         max_tensor = op.cast_like(max_tensor, self)
 
+    if min_tensor is None:
+        return op.Min(self, max_tensor)
+    if max_tensor is None:
+        return op.Max(self, min_tensor)
     return op.Clip(self, min_tensor, max_tensor)
 
 
@@ -639,7 +643,7 @@ def aten_clamp_max(op: TranslationContext, self: ir.Value, max_: float) -> ir.Va
 
     # This implementation does not intend to handle when self is an empty tensor
     max__tensor = op.cast_like(max__tensor, self)
-    return op.Clip(self, None, max__tensor)
+    return op.Min(self, max__tensor)
 
 
 @onnx_impl(aten.clamp_max.Tensor)
@@ -653,7 +657,7 @@ def aten_clamp_max_tensor(
     max_rank = len(common_ops.require_shape(op, max_))
     if max_rank == 0:
         max_ = op.cast_like(max_, self)
-        result = op.Clip(self, None, max_)
+        result = op.Min(self, max_)
     else:
         result = op.Min(self, max_)
 
@@ -667,7 +671,7 @@ def aten_clamp_min(op: TranslationContext, self: ir.Value, min_: float) -> ir.Va
 
     # This implementation does not intend to handle when self is an empty tensor
     min__tensor = op.cast_like(min__tensor, self)
-    return op.Clip(self, min__tensor, None)
+    return op.Max(self, min__tensor)
 
 
 @onnx_impl(aten.clamp_min.Tensor)
@@ -681,7 +685,7 @@ def aten_clamp_min_tensor(
     min_rank = len(common_ops.require_shape(op, min_))
     if min_rank == 0:
         min_ = op.cast_like(min_, self)
-        result = op.Clip(self, min_, None)
+        result = op.Max(self, min_)
     else:
         result = op.Max(self, min_)
 
@@ -995,13 +999,7 @@ def aten_frac(op: TranslationContext, self: ir.Value) -> ir.Value:
     """
 
     # https://pytorch.org/docs/stable/generated/torch.frac.html
-    return op.Sub(
-        self,
-        op.Mul(
-            op.Floor(op.Abs(self)),
-            op.Sign(self),
-        ),
-    )
+    return op.Sub(self, aten_trunc(op, self))
 
 
 @onnx_impl((aten.ge.Tensor, aten.ge.Scalar, aten.greater_equal.Tensor))
@@ -1495,6 +1493,15 @@ def aten_pow_tensor_scalar(
     op: TranslationContext, self: ir.Value, exponent: float
 ) -> ir.Value:
     """pow(Tensor self, Scalar exponent) -> Tensor"""
+    if (
+        isinstance(exponent, int)
+        and exponent < 0
+        and common_ops.require_dtype(op, self).is_integer()
+    ):
+        raise ValueError(
+            "Integers to negative integer powers are not allowed. "
+            "Cast the base to a floating-point dtype or use a nonnegative exponent."
+        )
     self, exponent_tensor = _promotion.promote(op, self, exponent, kind="BOOL_TO_LONG")
     return _pow_with_integer_cast(op, self, exponent_tensor)
 
@@ -1776,7 +1783,8 @@ def aten_trunc(op: TranslationContext, self: ir.Value) -> ir.Value:
     """trunc(Tensor self) -> Tensor"""
     if common_ops.require_dtype(op, self).is_integer():
         return op.Identity(self)
-    return op.Mul(op.Floor(op.Abs(self)), op.Sign(self))
+    rounded = op.Mul(_floating_unary(op, "Floor", op.Abs(self)), op.Sign(self))
+    return op.Where(op.Or(op.Equal(self, 0), op.IsNaN(self)), self, rounded)
 
 
 @onnx_impl(math.trunc)
@@ -2309,16 +2317,14 @@ def aten_gather(
     """gather(Tensor self, int dim, Tensor index, *, bool sparse_grad=False) -> Tensor"""
 
     if len(common_ops.require_shape(op, self)) == 0:
-        if len(common_ops.require_shape(op, index)) == 0:
-            return op.Identity(self)
-        else:
-            return op.Expand(self, op.Shape(index))
+        self = op.Reshape(self, [1])
 
     is_scalar_index = len(common_ops.require_shape(op, index)) == 0
     if is_scalar_index:
         index = op.Unsqueeze(index, [0])
 
     index = op.Cast(index, to=ir.DataType.INT64)
+    index = _nonnegative_index(op, self, dim, index)
     result = op.GatherElements(self, index, axis=dim)
 
     if is_scalar_index:
@@ -2541,12 +2547,118 @@ def aten_index_select(
     # Index may be a scalar. Reshape it to a rank 1 tensor.
     index = op.Reshape(index, op.constant([-1], dtype=ir.DataType.INT64))
     index = op.Cast(index, to=ir.DataType.INT64)
+    index = _nonnegative_index(op, self, dim, index)
     result = op.Gather(self, index, axis=dim)
 
     if self_is_scalar:
         result = op.Squeeze(result)
 
     return result
+
+
+def _nonnegative_index(
+    op: TranslationContext, self: ir.Value, dim: int, index: ir.Value
+) -> ir.Value:
+    """Keep PyTorch's invalid negative indices out of ONNX's wrapping interval."""
+    if index.const_value is not None:
+        if np.any(index.const_value.numpy() < 0):
+            raise ValueError(
+                "This indexing operation requires nonnegative indices. "
+                "Use indices in [0, input.size(dim)) rather than negative indices."
+            )
+        return index
+    axis = dim % len(common_ops.require_shape(op, self))
+    size = common_ops.require_shape(op, self)[axis]
+    dtype = common_ops.require_dtype(op, index)
+    bound = (
+        op.constant(size, dtype=dtype)
+        if isinstance(size, int)
+        else op.CastLike(
+            op.Squeeze(op.Shape(self, start=axis, end=axis + 1), [0]), index
+        )
+    )
+    # The axis size is outside ONNX Gather/Scatter's valid index interval.
+    return op.Where(op.Less(index, op.constant(0, dtype=dtype)), bound, index)
+
+
+@onnx_impl(aten.index_add.default)
+def aten_index_add(
+    op: TranslationContext,
+    self: ir.Value,
+    dim: int,
+    index: ir.Value,
+    source: ir.Value,
+    alpha: float = 1,
+) -> ir.Value:
+    rank = len(common_ops.require_shape(op, self))
+    if rank == 0:
+        self, source = op.Reshape(self, [1]), op.Reshape(source, [1])
+        rank = 1
+        scalar = True
+    else:
+        scalar = False
+    index = _nonnegative_index(op, self, dim, index)
+    shape = [1] * rank
+    shape[dim % rank] = -1
+    index = op.Expand(op.Reshape(index, shape), op.Shape(source))
+    if alpha != 1:
+        source = op.Mul(
+            source, op.constant(alpha, dtype=common_ops.require_dtype(op, source))
+        )
+    result = op.ScatterElements(self, index, source, axis=dim, reduction="add")
+    return op.Reshape(result, []) if scalar else result
+
+
+@onnx_impl(aten.index_copy.default)
+def aten_index_copy(
+    op: TranslationContext,
+    self: ir.Value,
+    dim: int,
+    index: ir.Value,
+    source: ir.Value,
+) -> ir.Value:
+    rank = len(common_ops.require_shape(op, self))
+    scalar = rank == 0
+    if scalar:
+        self, source = op.Reshape(self, [1]), op.Reshape(source, [1])
+        rank = 1
+    index = _nonnegative_index(op, self, dim, index)
+    shape = [1] * rank
+    shape[dim % rank] = -1
+    index = op.Expand(op.Reshape(index, shape), op.Shape(source))
+    result = op.ScatterElements(self, index, source, axis=dim)
+    return op.Reshape(result, []) if scalar else result
+
+
+@onnx_impl((aten.index_fill.int_Scalar, aten.index_fill.int_Tensor))
+def aten_index_fill(
+    op: TranslationContext,
+    self: ir.Value,
+    dim: int,
+    index: ir.Value,
+    value: float | ir.Value,
+) -> ir.Value:
+    rank = len(common_ops.require_shape(op, self))
+    scalar = rank == 0
+    if scalar:
+        self = op.Reshape(self, [1])
+        rank = 1
+    index = op.Reshape(index, [-1])
+    shape = [1] * rank
+    shape[dim % rank] = -1
+    update_shape = op.ScatterElements(
+        op.Shape(self), [dim % rank], op.Shape(index), axis=0
+    )
+    indices = op.Expand(op.Reshape(index, shape), update_shape)
+    fill = (
+        op.CastLike(value, self)
+        if isinstance(value, ir.Value)
+        else op.constant(value, dtype=common_ops.require_dtype(op, self))
+    )
+    updates = op.Expand(fill, update_shape)
+    # Unlike index_copy, index_fill explicitly permits negative indices.
+    result = op.ScatterElements(self, indices, updates, axis=dim)
+    return op.Reshape(result, []) if scalar else result
 
 
 @onnx_impl(aten.logsumexp.default)
@@ -2951,6 +3063,7 @@ def aten_scatter_src(
         index = op.Unsqueeze(index, [0])
     if len(common_ops.require_shape(op, src)) == 0:
         src = op.Unsqueeze(src, [0])
+    index = _nonnegative_index(op, self, dim, index)
     return op.ScatterElements(self, index, src, axis=dim)
 
 
@@ -2968,6 +3081,7 @@ def aten_scatter_value(
         index = op.Unsqueeze(index, [0])
     scalar_tensor = ir.tensor([value], dtype=self.dtype)
     src = op.ConstantOfShape(op.Shape(index), value=scalar_tensor)
+    index = _nonnegative_index(op, self, dim, index)
     return op.ScatterElements(self, index, src, axis=dim)
 
 
@@ -2984,6 +3098,7 @@ def aten_scatter_add(
     # PyTorch consumes only src's prefix bounded by index; ONNX requires equal shapes.
     rank = len(common_ops.require_shape(op, index))
     src = op.Slice(src, [0] * rank, op.Shape(index))
+    index = _nonnegative_index(op, self, dim, index)
     return op.ScatterElements(self, index, src, axis=dim, reduction="add")
 
 
@@ -3767,11 +3882,34 @@ def aten_as_strided(
     # and gather it with a tensor of those flat indices shaped like the output, we
     # reproduce the view as a single Gather. This avoids the hard-to-fold loop of
     # the previous implementation.
-    # This read lowering assumes logical row-major order matches storage.
-    self_flatten = op.Reshape(self, [-1])
-    return op.Gather(
-        self_flatten, _as_strided_indices(op, size, stride, storage_offset)
-    )
+    storage, base_offset, _ = _as_strided_storage(op, self)
+    offset = base_offset if storage_offset is None else storage_offset
+    shape = common_ops.require_shape(op, self)
+    static_size = [value for value in size if isinstance(value, int)]
+    static_stride = [value for value in stride if isinstance(value, int)]
+    static_shape = [value for value in shape if isinstance(value, int)]
+    if (
+        isinstance(offset, int)
+        and len(static_size) == len(size)
+        and len(static_stride) == len(stride)
+        and len(static_shape) == len(shape)
+        and all(value > 0 for value in static_size)
+    ):
+        end = offset + sum(
+            (length - 1) * step
+            for length, step in zip(static_size, static_stride, strict=True)
+        )
+        if offset < base_offset or end >= base_offset + math.prod(static_shape):
+            raise NotImplementedError(
+                "as_strided reads storage outside the visible ONNX input. "
+                "Pass the complete backing tensor and construct the view inside the model."
+            )
+    indices = _as_strided_indices(op, size, stride, offset)
+    if base_offset:
+        indices = op.Sub(indices, base_offset)
+    self_flatten = op.Reshape(storage, [-1])
+    indices = _nonnegative_index(op, self_flatten, 0, indices)
+    return op.Gather(self_flatten, indices)
 
 
 def _as_strided_indices(
@@ -3847,16 +3985,10 @@ def _as_strided_indices(
     return indices
 
 
-@onnx_impl((aten.as_strided_scatter.default, prims.as_strided_scatter.default))
-def aten_as_strided_scatter(
-    op: TranslationContext,
-    self: ir.Value,
-    src: ir.Value,
-    size: Sequence[int | ir.Value],
-    stride: Sequence[int | ir.Value],
-    storage_offset: ir.Value | int | None = None,
-) -> ir.Value:
-    """Functional strided writes into a dense base, without materializing storage holes."""
+def _as_strided_storage(
+    op: TranslationContext, self: ir.Value
+) -> tuple[ir.Value, int, list[int] | None]:
+    """Recover the visible dense storage order from captured tensor metadata."""
     producer = self.producer()
     node = self.meta.get("node")
     if node is None and producer is not None:
@@ -3868,25 +4000,41 @@ def aten_as_strided_scatter(
         base_offset = tensor.storage_offset()
         if not isinstance(base_offset, int):
             raise NotImplementedError(
-                "as_strided_scatter requires a static base storage offset"
+                "as_strided requires a static base storage offset. Make the input contiguous before exporting."
             )
         if not tensor.is_contiguous():
             strides = tensor.stride()
             if not all(isinstance(step, int) for step in strides):
                 raise NotImplementedError(
-                    "as_strided_scatter requires a known dense storage order"
+                    "as_strided requires a known dense storage order. Make the input contiguous before exporting."
                 )
             permutation = sorted(
                 range(tensor.ndim), key=lambda axis: strides[axis], reverse=True
             )
             if not tensor.permute(permutation).is_contiguous():
                 raise NotImplementedError(
-                    "as_strided_scatter does not support base tensors with storage holes"
+                    "as_strided cannot recover storage holes from an ONNX tensor input. "
+                    "Pass the complete backing tensor and construct the view inside the model, "
+                    "or make the input contiguous before applying as_strided."
                 )
     # ONNX tensors store logical values. A dense permutation makes flattening
     # follow storage order; subtract the base offset because storage preceding
     # the visible input is not part of its ONNX value.
     storage = op.Transpose(self, perm=permutation) if permutation is not None else self
+    return storage, base_offset, permutation
+
+
+@onnx_impl((aten.as_strided_scatter.default, prims.as_strided_scatter.default))
+def aten_as_strided_scatter(
+    op: TranslationContext,
+    self: ir.Value,
+    src: ir.Value,
+    size: Sequence[int | ir.Value],
+    stride: Sequence[int | ir.Value],
+    storage_offset: ir.Value | int | None = None,
+) -> ir.Value:
+    """Functional strided writes into a dense base, without materializing storage holes."""
+    storage, base_offset, permutation = _as_strided_storage(op, self)
     offset = base_offset if storage_offset is None else storage_offset
     indices = _as_strided_indices(op, size, stride, offset)
     if base_offset:

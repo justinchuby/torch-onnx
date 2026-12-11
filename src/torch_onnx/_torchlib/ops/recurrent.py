@@ -21,6 +21,126 @@ if TYPE_CHECKING:
 aten = torch.ops.aten
 
 
+@onnx_impl(aten.rnn_tanh.input)
+def aten_rnn_tanh(
+    op: TranslationContext,
+    input: ir.Value,
+    hx: ir.Value,
+    params: Sequence[ir.Value],
+    has_biases: bool,
+    num_layers: int,
+    dropout: float,
+    train: bool,
+    bidirectional: bool,
+    batch_first: bool,
+) -> tuple[ir.Value, ir.Value]:
+    return _rnn(
+        op,
+        input,
+        hx,
+        params,
+        has_biases,
+        num_layers,
+        dropout,
+        train,
+        bidirectional,
+        batch_first,
+        "Tanh",
+    )
+
+
+@onnx_impl(aten.rnn_relu.input)
+def aten_rnn_relu(
+    op: TranslationContext,
+    input: ir.Value,
+    hx: ir.Value,
+    params: Sequence[ir.Value],
+    has_biases: bool,
+    num_layers: int,
+    dropout: float,
+    train: bool,
+    bidirectional: bool,
+    batch_first: bool,
+) -> tuple[ir.Value, ir.Value]:
+    return _rnn(
+        op,
+        input,
+        hx,
+        params,
+        has_biases,
+        num_layers,
+        dropout,
+        train,
+        bidirectional,
+        batch_first,
+        "Relu",
+    )
+
+
+def _rnn(
+    op: TranslationContext,
+    input: ir.Value,
+    hx: ir.Value,
+    params: Sequence[ir.Value],
+    has_biases: bool,
+    num_layers: int,
+    dropout: float,
+    train: bool,
+    bidirectional: bool,
+    batch_first: bool,
+    activation: str,
+) -> tuple[ir.Value, ir.Value]:
+    if hx.shape is None or len(hx.shape) != 3 or not isinstance(hx.shape[2], int):
+        raise ValueError(
+            "RNN requires a known hidden size in hx.shape[2]. Keep the hidden dimension static when exporting."
+        )
+    hidden = hx.shape[2]
+    directions = 2 if bidirectional else 1
+    width = 4 if has_biases else 2
+    current = op.Transpose(input, perm=[1, 0, 2]) if batch_first else input
+    final = []
+    for layer in range(num_layers):
+        weights = []
+        recurrent = []
+        biases = []
+        for direction in range(directions):
+            start = (layer * directions + direction) * width
+            weights.append(op.Unsqueeze(params[start], [0]))
+            recurrent.append(op.Unsqueeze(params[start + 1], [0]))
+            if has_biases:
+                biases.append(
+                    op.Unsqueeze(
+                        op.Concat(params[start + 2], params[start + 3], axis=0), [0]
+                    )
+                )
+        weight = weights[0] if directions == 1 else op.Concat(*weights, axis=0)
+        recurrence = recurrent[0] if directions == 1 else op.Concat(*recurrent, axis=0)
+        bias = None
+        if has_biases:
+            bias = biases[0] if directions == 1 else op.Concat(*biases, axis=0)
+        initial = op.Slice(hx, [layer * directions], [(layer + 1) * directions], [0])
+        output, last = op.RNN(
+            current,
+            weight,
+            recurrence,
+            bias,
+            None,
+            initial,
+            hidden_size=hidden,
+            direction="bidirectional" if bidirectional else "forward",
+            activations=[activation] * directions,
+            outputs=2,
+            output_types=[input.type, hx.type],
+        )
+        current = _rnn_output_to_layer_output(op, output, bidirectional, hidden)
+        if layer < num_layers - 1 and train and dropout:
+            current = residual.aten_dropout(op, current, dropout, train)
+        final.append(last)
+    if batch_first:
+        current = op.Transpose(current, perm=[1, 0, 2])
+    return current, final[0] if len(final) == 1 else op.Concat(*final, axis=0)
+
+
 def _rnn_output_to_layer_output(
     op: TranslationContext, Y: ir.Value, bidirectional: bool, hidden_size: int
 ) -> ir.Value:

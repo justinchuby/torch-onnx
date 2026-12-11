@@ -53,6 +53,162 @@ def _check(
 
 
 @pytest.mark.parametrize("optimize", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32, torch.float64])
+@pytest.mark.parametrize("reduction", ["none", "mean", "sum"])
+def test_probability_bce_preserves_small_probability_loss(dtype, reduction, optimize):
+    p = torch.tensor(
+        [0, 1e-30, 1e-20, 1e-12, 1e-8, 1e-7, 1e-5, 0.1, 0.5, 0.999, 1],
+        dtype=dtype,
+    )
+    probabilities = p.expand(3, -1)
+    target = torch.tensor([0, 0.25, 1], dtype=dtype)[:, None].expand_as(probabilities)
+    weight = torch.linspace(0.5, 1.5, p.numel(), dtype=dtype)
+    model = _Function(
+        lambda x, y: F.binary_cross_entropy(x, y, weight=weight, reduction=reduction)
+    ).eval()
+    _check(
+        model,
+        (probabilities, target),
+        optimize=optimize,
+        rtol=1e-3
+        if dtype == torch.float16
+        else 2e-6
+        if dtype == torch.float32
+        else 2e-14,
+        atol=0,
+    )
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32, torch.float64])
+@pytest.mark.parametrize("reduction", ["none", "mean", "sum"])
+def test_soft_margin_loss_preserves_positive_margin_tail(dtype, reduction, optimize):
+    x = torch.tensor(
+        [-80, -40, -10, -1, -0.0, 0.0, 1, 10, 40, 80],
+        dtype=dtype,
+    )
+    target = torch.tensor([-1, 0, 1], dtype=dtype)[:, None].expand(3, x.numel())
+    model = _Function(lambda a, y: F.soft_margin_loss(a, y, reduction=reduction)).eval()
+    _check(
+        model,
+        (x.expand_as(target), target),
+        optimize=optimize,
+        rtol=1e-3
+        if dtype == torch.float16
+        else 2e-6
+        if dtype == torch.float32
+        else 2e-14,
+        atol=0,
+        reference=True,
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_soft_margin_nonfinite_semantics(dtype):
+    x = torch.tensor([-float("inf"), float("inf"), float("nan")], dtype=dtype)
+    target = torch.tensor([-1, 0, 1], dtype=dtype)[:, None].expand(3, 3)
+    _check(
+        _Function(lambda a, y: F.soft_margin_loss(a, y, reduction="none")).eval(),
+        (x.expand_as(target), target),
+        optimize=True,
+        reference=True,
+        rtol=0,
+        atol=0,
+    )
+
+
+@pytest.mark.parametrize("shape", [(), (0, 2)])
+@pytest.mark.parametrize("reduction", ["none", "mean", "sum"])
+def test_soft_margin_scalar_and_empty(shape, reduction):
+    x = torch.full(shape, 40.0)
+    _check(
+        _Function(lambda a, y: F.soft_margin_loss(a, y, reduction=reduction)).eval(),
+        (x, torch.ones_like(x)),
+        optimize=True,
+        rtol=2e-6,
+        atol=0,
+    )
+
+
+def test_soft_margin_dynamic_mean_accepts_empty_input():
+    model = _Function(F.soft_margin_loss).eval()
+    length = torch.export.Dim("length")
+    program = torch_onnx.export(
+        model,
+        (torch.ones(3), torch.ones(3)),
+        dynamic_shapes=(({0: length}, {0: length}),),
+        verbose=False,
+    )
+    try:
+        onnx.checker.check_model(ir.to_proto(program.model), full_check=True)
+        for size in (0, 5):
+            x = torch.full((size,), 40.0)
+            target = torch.ones_like(x)
+            torch.testing.assert_close(
+                program(x, target)[0],
+                model(x, target),
+                rtol=2e-6,
+                atol=0,
+                equal_nan=True,
+            )
+    finally:
+        program.release()
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32, torch.float64])
+@pytest.mark.parametrize("reduction", ["none", "mean", "sum"])
+def test_soft_margin_mixed_target_dtype(dtype, reduction):
+    x = torch.tensor([-2, -0.5, 0, 0.5, 2], dtype=dtype)
+    target = torch.tensor([-1.01, 0.25, 0, 1.01, 1], dtype=torch.float64)
+    _check(
+        _Function(lambda a, y: F.soft_margin_loss(a, y, reduction=reduction)).eval(),
+        (x, target),
+        optimize=True,
+        reference=True,
+        rtol=1e-3
+        if dtype == torch.float16
+        else 2e-6
+        if dtype == torch.float32
+        else 2e-14,
+        atol=0,
+    )
+
+
+def test_soft_margin_bfloat16_arithmetic():
+    x = torch.tensor([-80, -40, -2, -0.5, 0, 0.5, 2, 40, 80], dtype=torch.bfloat16)
+    _check(
+        _Function(lambda a, y: F.soft_margin_loss(a, y, reduction="none")).eval(),
+        (x, torch.ones_like(x)),
+        optimize=True,
+        reference=True,
+        rtol=0,
+        atol=0,
+    )
+
+
+@pytest.mark.opset29
+@pytest.mark.parametrize("kind", ["bce", "soft_margin"])
+def test_probability_losses_retain_native_log1p(kind):
+    function = F.binary_cross_entropy if kind == "bce" else F.soft_margin_loss
+    x = (
+        torch.tensor([1e-20, 1e-8, 0.1])
+        if kind == "bce"
+        else torch.tensor([10.0, 40.0, 80.0])
+    )
+    target = torch.zeros_like(x) if kind == "bce" else torch.ones_like(x)
+    graph = _check(
+        _Function(lambda a, y: function(a, y, reduction="none")).eval(),
+        (x, target),
+        optimize=True,
+        opset=29,
+        rtol=2e-6,
+        atol=0,
+        reference=True,
+    )
+    assert any(node.op_type == "Log1p" for node in graph.graph)
+
+
+@pytest.mark.parametrize("optimize", [False, True])
 @pytest.mark.parametrize("kind", ["module", "functional", "no_running_stats"])
 def test_issue_206627_batch_norm_uses_batch_statistics(optimize, kind):
     generator = torch.Generator().manual_seed(7)

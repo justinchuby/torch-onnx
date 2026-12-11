@@ -9,6 +9,33 @@ from _common.export_checks import _compare, _Function
 import torch_onnx
 
 
+@pytest.mark.parametrize("kind", ["max", "avg"])
+@pytest.mark.parametrize("optimize", [False, True])
+def test_padded_ceil_pool_preserves_final_window_shape(kind, optimize):
+    # pytorch/pytorch#208444.
+    function = F.max_pool2d if kind == "max" else F.avg_pool2d
+    from onnx.reference import ReferenceEvaluator
+
+    model = _Function(lambda x: function(x, 2, padding=1, ceil_mode=True)).eval()
+    x = torch.arange(98.0).reshape(1, 2, 7, 7)
+    program = torch_onnx.export(
+        model, (x,), opset_version=18, optimize=optimize, verbose=False
+    )
+    try:
+        # ONNX 1.23.2 AveragePool shape inference counts an excluded final window.
+        # Its reference execution and ORT agree with eager's 4x4 output.
+        onnx.checker.check_model(program.model_proto, full_check=kind == "max")
+        expected = model(x)
+        assert tuple(program.model.graph.outputs[0].shape) == tuple(expected.shape)
+        reference = ReferenceEvaluator(program.model_proto).run(
+            None, {program.model.graph.inputs[0].name: x.numpy()}
+        )[0]
+        torch.testing.assert_close(torch.from_numpy(reference), expected)
+        torch.testing.assert_close(program(x)[0], expected)
+    finally:
+        program.release()
+
+
 @pytest.mark.parametrize("optimize", [False, True])
 @pytest.mark.parametrize("ndim", [2, 3])
 @pytest.mark.parametrize("ceil_mode", [False, True])

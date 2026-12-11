@@ -14,6 +14,7 @@ import torch
 from torch_onnx._torchlib._torchlib_registry import onnx_impl
 from torch_onnx._torchlib.ops import (
     _promotion,
+    _special_math,
     normalization,
 )
 from torch_onnx._torchlib.ops import (
@@ -370,6 +371,48 @@ def aten_cross_entropy_loss(
     if unbatched and reduction == 0:
         loss = op.Squeeze(loss, [0])
     return loss
+
+
+@onnx_impl(aten.soft_margin_loss.default)
+def aten_soft_margin_loss(
+    op: TranslationContext,
+    self: ir.Value,
+    target: ir.Value,
+    reduction: int = 1,
+) -> ir.Value:
+    """Keep log1p tails and ATen's input-dtype exponential overflow."""
+    dtype = common_ops.require_dtype(op, self)
+    if target.dtype != dtype:
+        target = op.Cast(target, to=dtype)
+    margin = op.Mul(op.Neg(self), target)
+    if dtype == ir.DataType.BFLOAT16:
+        exponential = op.Cast(op.Exp(op.Cast(margin, to=ir.DataType.FLOAT)), to=dtype)
+    else:
+        exponential = op.Exp(margin)
+    if op.builder.opset >= 29:
+        loss = op.Log1p(exponential)
+    else:
+        loss = _special_math.log1p(op, exponential)
+    if reduction:
+        computation, _ = _promotion.reduction_dtypes(op, loss)
+        loss = op.Cast(loss, to=computation) if loss.dtype != computation else loss
+        if reduction == 1:
+            shape = loss.shape
+            if shape is not None and all(isinstance(dim, int) for dim in shape):
+                loss = (
+                    op.constant(math.nan, dtype=computation)
+                    if any(dim == 0 for dim in shape)
+                    else op.ReduceMean(loss, keepdims=False)
+                )
+            else:
+                # ReduceMean is undefined for empty inputs in the ONNX spec.
+                loss = op.Div(
+                    op.ReduceSum(loss, keepdims=False),
+                    op.Cast(op.Size(loss), to=computation),
+                )
+        else:
+            loss = op.ReduceSum(loss, keepdims=False)
+    return op.cast_like(loss, self) if loss.dtype != dtype else loss
 
 
 @onnx_impl(aten.binary_cross_entropy_with_logits.default)

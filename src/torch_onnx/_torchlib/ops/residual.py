@@ -1023,12 +1023,12 @@ def aten_softmax(
 ) -> ir.Value:
     """softmax(Tensor self, int dim, ScalarType? dtype=None) -> Tensor"""
 
+    if dtype != -1 and dtype is not None:
+        self = op.Cast(self, to=dtype)
     self_is_scalar = len(common_ops.require_shape(op, self)) == 0
     if self_is_scalar:
         self = op.Unsqueeze(self, op.constant([0], dtype=ir.DataType.INT64))
     result = op.Softmax(self, axis=dim)
-    if dtype != -1 and dtype is not None:
-        result = op.Cast(result, to=dtype)
     if self_is_scalar:
         # Convert to scalar when input is scalar
         result = op.Squeeze(result)

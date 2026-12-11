@@ -5,8 +5,76 @@ Removed in 6dca9f63bc4975ac323044a440c2c7e5f8512408. Preserve original
 index/update tensors and in-place computations; use torch.cond for control flow.
 """
 
+import onnx
+import onnxruntime as ort
+import pytest
 import torch
+from _common.export_checks import _Function
 from _common.runtime import RecoveredRuntimeHarness
+
+import torch_onnx
+
+
+@pytest.mark.parametrize(
+    "operation", ["gather", "index_select", "scatter", "index_add", "index_copy"]
+)
+@pytest.mark.parametrize("optimize", [False, True])
+@pytest.mark.parametrize("dim", [0, -1])
+def test_nonnegative_index_contract_survives_export(operation, optimize, dim):
+    # pytorch/pytorch#208609: these operations do not implement Python wrapping.
+    def function(x, index):
+        if operation in ("gather", "index_select"):
+            return getattr(torch, operation)(x, dim, index)
+        if operation == "scatter":
+            return x.scatter(dim, index, torch.tensor([10.0, 20.0]))
+        return getattr(x, operation)(dim, index, torch.tensor([10.0, 20.0]))
+
+    model = _Function(function).eval()
+    x, valid = torch.arange(5.0), torch.tensor([0, 2])
+    program = torch_onnx.export(
+        model,
+        (x, valid),
+        opset_version=18,
+        optimize=optimize,
+        verbose=False,
+        dynamic_shapes=(({0: torch.export.Dim("width", min=3, max=12)}, None),),
+    )
+    try:
+        onnx.checker.check_model(program.model_proto, full_check=True)
+        for width in (5, 7):
+            value = torch.arange(width, dtype=torch.float32)
+            for index in (valid, torch.tensor([width - 1, 1])):
+                torch.testing.assert_close(
+                    program(value, index)[0], model(value, index)
+                )
+            for invalid in (torch.tensor([-1, 0]), torch.tensor([width, 0])):
+                with pytest.raises((IndexError, RuntimeError)):
+                    model(value, invalid)
+                with pytest.raises(
+                    (
+                        ort.capi.onnxruntime_pybind11_state.InvalidArgument,
+                        ort.capi.onnxruntime_pybind11_state.Fail,
+                    )
+                ):
+                    program(value, invalid)
+    finally:
+        program.release()
+
+
+@pytest.mark.parametrize("operation", ["take", "index_fill"])
+def test_negative_indices_remain_valid_for_wrapping_operations(operation):
+    def function(x, index):
+        return (
+            torch.take(x, index) if operation == "take" else x.index_fill(0, index, 9.0)
+        )
+
+    model = _Function(function).eval()
+    x, index = torch.arange(5.0), torch.tensor([-1, 0])
+    program = torch_onnx.export(model, (x, index), opset_version=18, verbose=False)
+    try:
+        torch.testing.assert_close(program(x, index)[0], model(x, index))
+    finally:
+        program.release()
 
 
 class _IndexAdd(torch.nn.Module):

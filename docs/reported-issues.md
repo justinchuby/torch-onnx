@@ -23,6 +23,36 @@ execution exactly. ORT retains a small intermediate FP16 LogSoftmax rounding
 deviation even with runtime optimization disabled, so its comparison uses a
 half-precision tolerance that still detects the original incorrect class count.
 
+## December 11 reports
+
+The author-filtered search includes all 19 reports created after December 3,
+including closed reports. Regressions remain in their existing operator,
+recurrent, attention, optimizer, naming, and verification suites.
+
+| PyTorch issue | Standalone result |
+| --- | --- |
+| [208951](https://github.com/pytorch/pytorch/issues/208951), mixed integer/float power | Already correct: operator-owned promotion preserves fractional results and the promoted output dtype. |
+| [208949](https://github.com/pytorch/pytorch/issues/208949), noncontiguous `as_strided` | Recover dense storage order and the visible storage offset from capture metadata before gathering. Reject input storage holes and statically known reads outside the visible tensor; ONNX inputs do not contain hidden backing storage. |
+| [208609](https://github.com/pytorch/pytorch/issues/208609), negative indexing | Gather, index-select, scatter, index-add, and index-copy retain eager's nonnegative-index contract. Dynamic negative indices are mapped outside the valid ONNX indexing interval, rather than wrapping. Constant nonnegative indices add no guard nodes. Native index-fill retains its distinct negative-index support, as does take. |
+| [208608](https://github.com/pytorch/pytorch/issues/208608), one-sided clamp infinity | Use Min/Max for one-sided bounds, avoiding Clip's omitted-bound finite dtype extrema. Cover scalar and tensor bounds, infinities, and NaNs. |
+| [208568](https://github.com/pytorch/pytorch/issues/208568), trunc/fix/frac signed zero | Preserve zero and NaN inputs in trunc/fix; frac subtracts the same truncation, retaining eager's zero signs and nonfinite behavior. Reference execution checks signs because ORT can lose them in Where. |
+| [208567](https://github.com/pytorch/pytorch/issues/208567), fully masked SDPA | Already correct for Boolean and additive masks: fully masked rows produce zero without changing partially masked rows. Cover native and math paths with optimization enabled and disabled. |
+| [208565](https://github.com/pytorch/pytorch/issues/208565), softmax compute dtype | Cast before Softmax rather than after it. Direct native-IR fixtures verify computation dtype independently of frontend decompositions. |
+| [208520](https://github.com/pytorch/pytorch/issues/208520), SDPA dropout in eval mode | Reuse the training-aware math attention helper at opset 23, including probability one. Fractional dropout is checked against reference execution and an explicit true training input. ORT 1.32's inference optimization removes even correctly specified training Dropout; no runtime-specific graph workaround is introduced. |
+| [208519](https://github.com/pytorch/pytorch/issues/208519), negative integer scalar exponent | Reject negative integer scalar exponents on integer bases with an actionable translation error. This does not claim portable runtime assertions for arbitrary tensor-valued integer exponents. |
+| [208516](https://github.com/pytorch/pytorch/issues/208516), probability BCE cancellation | Already correct via compensated log1p. Protect small positive probabilities, target endpoints, weights, reductions, and native opset 29. |
+| [208446](https://github.com/pytorch/pytorch/issues/208446), RNN sequence unrolling | Add native Tanh/Relu RNN lowering, including directions, layers, biases, initial states, and batch-first layout. Retain the tensor decomposition for dtypes absent from the ONNX RNN schema, such as BF16, without overriding custom translations. Direct IR supports symbolic sequence lengths. Current torch.export still specializes nn.RNN's sequence axis; explicit named dynamic constraints now fail rather than silently exporting a static model. No frontend dynamic-RNN repair is claimed. |
+| [208445](https://github.com/pytorch/pytorch/issues/208445), Python shape control flow | Do not automatically narrow or specialize caller-supplied named Dim contracts after a capture constraint error. Surface torch.export's diagnostic and suggested fixes; use tensor control flow or an intentionally static/hinted shape contract where appropriate. |
+| [208444](https://github.com/pytorch/pytorch/issues/208444), padded ceil pooling | MaxPool is already correct. AveragePool retains a spec-valid graph and agrees with eager and reference/ORT execution on the reported 4x4 output. ONNX 1.23.2's full shape checker incorrectly counts an excluded final AveragePool window; its metadata-inference issue is not repaired by changing pooling semantics. |
+| [208431](https://github.com/pytorch/pytorch/issues/208431), empty mean | Retain native ReduceMean and reference NaN evidence. ONNX does not specify empty-reduction values; ORT 1.32 returns zero. No runtime-only decomposition or cross-runtime NaN guarantee is claimed for general mean. |
+| [208430](https://github.com/pytorch/pytorch/issues/208430), projected LSTM | Already rejected with an actionable suggestion to use proj_size=0, rather than emitting incompatible native LSTM dimensions. Native ONNX LSTM has no projection input. |
+| [208429](https://github.com/pytorch/pytorch/issues/208429), covering accumulation | Constrain the static covering-ScatterND rewrite to reduction=none; additive/multiplicative/min/max reductions must retain the base. Cover export-time and repeated explicit optimization, permutations, and duplicate indices. |
+| [208225](https://github.com/pytorch/pytorch/issues/208225), soft-margin tails (closed) | Float32/64 tails already correct via log1p. Native soft-margin also preserves input-dtype exponential overflow and output dtype lost by decomposition, including half precision; reference execution covers ORT's automatic half-Exp widening difference. Empty reduction handling is local to this loss, not a general ReduceMean rewrite. |
+| [208224](https://github.com/pytorch/pytorch/issues/208224), empty input/output names (closed) | Reject empty caller-supplied graph input/output names before renaming. |
+| [208223](https://github.com/pytorch/pytorch/issues/208223), verify falsely accepts NaN (closed) | Matching infinities/NaNs have zero differences; mismatched nonfinite values have infinite differences instead of NaN statistics. End-to-end verification now reports an accuracy failure for an intentionally incorrect NaN-producing translation. |
+
+## Earlier reports
+
 | PyTorch issue | Standalone result |
 | --- | --- |
 | [207669](https://github.com/pytorch/pytorch/issues/207669), conditional inside a loop | Function domain imports already agree. The native fixture exposed a separate nested-scope SSA name collision; run the existing IR name-fix pass after final renaming, including unoptimized exports. |

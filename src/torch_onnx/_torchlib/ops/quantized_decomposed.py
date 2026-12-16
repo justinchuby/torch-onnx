@@ -185,12 +185,23 @@ def quantized_decomposed_quantize_per_channel(
         # even at the full int32 range.
         return op.Cast(_clip(op, quantized, quant_min, quant_max), to=dtype)
 
+    if input.dtype in (ir.DataType.FLOAT16, ir.DataType.BFLOAT16):
+        # PyTorch upcasts float16/bfloat16 inputs to float32 before dividing by
+        # scales; upcasting here preserves float32 scale precision and satisfies
+        # opset-18 QuantizeLinear type constraints.
+        input = op.Cast(input, to=ir.DataType.FLOAT)
+
     # ONNX QuantizeLinear requires the scale to share the input element type and the
     # zero_point to share the (quantized) output element type. PyTorch passes scales as
     # float64 and zero_points as int64, so cast both to the expected ONNX types.
+    cast_scales = (
+        scales
+        if input.dtype is not None and scales.dtype == input.dtype
+        else op.cast_like(scales, input)
+    )
     quantized = op.QuantizeLinear(
         input,
-        op.cast_like(scales, input),
+        cast_scales,
         op.Cast(zero_points, to=dtype),
         axis=axis,
     )

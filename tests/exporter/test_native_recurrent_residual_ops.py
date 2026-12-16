@@ -645,6 +645,55 @@ class TestNativeRecurrentResidualOps(common_utils.TestCase):
                 list(expected),
             )
 
+    @common_utils.parametrize("equal_nan", [False, True])
+    @common_utils.parametrize("runtime", [False, True])
+    def test_allclose_nonfinite_and_equal_nan(self, device, equal_nan, runtime):
+        cases = (
+            ([float("inf"), 1.0], [float("inf"), 1.0]),
+            ([float("-inf"), 1.0], [float("-inf"), 1.0]),
+            ([float("inf")], [float("-inf")]),
+            ([float("inf")], [1.0]),
+            ([1.0], [float("inf")]),
+            ([float("nan"), 1.0], [float("nan"), 1.0]),
+            ([float("nan"), 1.0], [1.0, 1.0]),
+        )
+        for lhs_vals, rhs_vals in cases:
+            lhs = torch.tensor(lhs_vals, device=device)
+            rhs = torch.tensor(rhs_vals, device=device)
+            expected = torch.as_tensor(torch.allclose(lhs, rhs, equal_nan=equal_nan))
+            actual = _evaluate(
+                lambda op, x, y: residual.aten_allclose(op, x, y, equal_nan=equal_nan),
+                [lhs, rhs],
+                expected,
+                runtime=runtime,
+            )
+            self.assertEqual(actual, expected)
+
+    def test_allclose_omits_isnan_when_equal_nan_is_false(self, device):
+        graph = ir.Graph(
+            inputs=[
+                ir.Value(
+                    name="a", type=ir.TensorType(ir.DataType.FLOAT), shape=ir.Shape([2])
+                ),
+                ir.Value(
+                    name="b", type=ir.TensorType(ir.DataType.FLOAT), shape=ir.Shape([2])
+                ),
+            ],
+            outputs=[],
+            nodes=[],
+            opset_imports={"": 18},
+        )
+        from torch_onnx import _ir_builder
+
+        builder = _ir_builder.GraphBuilder(graph, opset=18)
+        context = _ir_builder.TranslationContext(builder)
+        graph.outputs.append(
+            residual.aten_allclose(
+                context, graph.inputs[0], graph.inputs[1], equal_nan=False
+            )
+        )
+        self.assertFalse(any(node.op_type == "IsNaN" for node in graph))
+
     @common_utils.parametrize("optimize", [False, True])
     def test_export(self, device, optimize):
         class Model(torch.nn.Module):

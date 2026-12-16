@@ -254,7 +254,7 @@ def aten_celu(op: TranslationContext, self: ir.Value, alpha: float = 1.0) -> ir.
 def aten_col2im(
     op: TranslationContext,
     self: ir.Value,
-    output_size: ir.Value,
+    output_size: ir.Value | Sequence[int | ir.Value],
     kernel_size: ir.Value,
     dilation: Sequence[int] = (1, 1),
     padding: Sequence[int] = (0, 0),
@@ -275,7 +275,16 @@ def aten_col2im(
     else:  # assert len(padding) == 4, already [w, x, y, z]
         pads = padding
 
-    return op.Col2Im(
+    if isinstance(output_size, Sequence) and any(
+        isinstance(dim, ir.Value) for dim in output_size
+    ):
+        output_size = common_ops.merge_dims(op, output_size)
+
+    unbatched = self.shape is not None and len(self.shape) == 2
+    if unbatched:
+        self = op.Unsqueeze(self, [0])
+
+    result = op.Col2Im(
         self,
         output_size,
         kernel_size,
@@ -283,6 +292,9 @@ def aten_col2im(
         pads=pads,
         strides=stride,
     )
+    if unbatched:
+        result = op.Squeeze(result, [0])
+    return result
 
 
 @onnx_impl(aten.cross_entropy_loss.default)
@@ -656,6 +668,10 @@ def aten_im2col(
 ) -> ir.Value:
     """im2col(Tensor self, int[2] kernel_size, int[2] dilation=1, int[2] padding=0, int[2] stride=1) -> Tensor"""
 
+    unbatched = self.shape is not None and len(self.shape) == 3
+    if unbatched:
+        self = op.Unsqueeze(self, [0])
+
     input_shape = op.Shape(self)
     input_h = op.Gather(input_shape, 2, axis=0)
     input_w = op.Gather(input_shape, 3, axis=0)
@@ -717,7 +733,10 @@ def aten_im2col(
     output = op.Gather(padded_input, blocks_row_indices, axis=2)
     output = op.Gather(output, blocks_col_indices, axis=4)
     output = op.Transpose(output, perm=[0, 1, 2, 4, 3, 5])
-    return op.Reshape(output, output_shape)
+    result = op.Reshape(output, output_shape)
+    if unbatched:
+        result = op.Squeeze(result, [0])
+    return result
 
 
 @onnx_impl(aten.leaky_relu.default)

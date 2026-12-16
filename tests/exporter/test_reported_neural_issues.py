@@ -646,3 +646,78 @@ def test_bce_logits_sub_epsilon_positive_tail_known_limitation(optimize, dtype):
         lambda a, t: F.binary_cross_entropy_with_logits(a, t, reduction="none")
     ).eval()
     _check(model, (x, target), optimize=optimize, rtol=1e-6, atol=0)
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+def test_im2col_and_col2im_support_unbatched_inputs(optimize):
+    x_3d = torch.arange(1, 2 * 4 * 5 + 1, dtype=torch.float32).reshape(2, 4, 5)
+    unfold = _Function(
+        lambda t: F.unfold(
+            t, kernel_size=(2, 3), dilation=(1, 1), padding=(1, 0), stride=(1, 2)
+        )
+    ).eval()
+    unfolded = unfold(x_3d)
+    _check(unfold, (x_3d,), optimize=optimize, rtol=0, atol=0)
+
+    fold = _Function(
+        lambda t: F.fold(
+            t,
+            output_size=(4, 5),
+            kernel_size=(2, 3),
+            dilation=(1, 1),
+            padding=(1, 0),
+            stride=(1, 2),
+        )
+    ).eval()
+    _check(fold, (unfolded,), optimize=optimize, rtol=0, atol=0)
+
+    # Batched inputs should not emit extra Unsqueeze/Squeeze wrappers.
+    x_4d = x_3d.unsqueeze(0)
+    batched_unfold = _check(unfold, (x_4d,), optimize=False, rtol=0, atol=0)
+    assert not any(node.op_type == "Squeeze" for node in batched_unfold.graph)
+    batched_fold = _check(fold, (unfold(x_4d),), optimize=False, rtol=0, atol=0)
+    assert not any(
+        node.op_type in {"Unsqueeze", "Squeeze"} for node in batched_fold.graph
+    )
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+@pytest.mark.parametrize("batched", [False, True])
+def test_unfold_fold_roundtrip_with_dynamic_spatial_dims(batched, optimize):
+    class UnfoldFold(torch.nn.Module):
+        def forward(self, x):
+            cols = F.unfold(x, kernel_size=(2, 3), padding=(1, 0), stride=(1, 1))
+            return F.fold(
+                cols,
+                output_size=x.shape[-2:],
+                kernel_size=(2, 3),
+                padding=(1, 0),
+                stride=(1, 1),
+            )
+
+    model = UnfoldFold().eval()
+    example = torch.arange(1, 2 * 4 * 5 + 1, dtype=torch.float32).reshape(
+        (1, 2, 4, 5) if batched else (2, 4, 5)
+    )
+    h_dim = torch.export.Dim("h", min=2, max=12)
+    w_dim = torch.export.Dim("w", min=4, max=12)
+    spatial_axes = {2: h_dim, 3: w_dim} if batched else {1: h_dim, 2: w_dim}
+    program = torch_onnx.export(
+        model,
+        (example,),
+        dynamic_shapes={"x": spatial_axes},
+        opset_version=18,
+        optimize=optimize,
+        verbose=False,
+    )
+    try:
+        for h, w in ((3, 4), (4, 5), (6, 7)):
+            shape = (1, 2, h, w) if batched else (2, h, w)
+            sample = torch.arange(1, 2 * h * w + 1, dtype=torch.float32).reshape(shape)
+            expected = model(sample)
+            torch.testing.assert_close(program(sample)[0], expected, rtol=0, atol=0)
+            torch.testing.assert_close(
+                program.call_reference(sample)[0], expected, rtol=0, atol=0
+            )
+    finally:
+        program.release()

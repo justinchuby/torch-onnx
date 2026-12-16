@@ -360,6 +360,53 @@ class TestNativeTorchlib(common_utils.TestCase):
             expected = torch.narrow(torch.from_numpy(x), dim, start, length)
             self.assertEqual(torch.from_numpy(result), expected)
 
+    @common_utils.parametrize("parameter_shape", [(), (1,), (1, 1)])
+    @common_utils.parametrize("overload", ["tensor", "tensor2"])
+    def test_dequantize_per_tensor_reshapes_single_element_parameters(
+        self, parameter_shape, overload
+    ):
+        x = torch.tensor([[-10, 0, 10], [20, -30, 40]], dtype=torch.int8)
+        scale = torch.tensor(0.5, dtype=torch.float32).reshape(parameter_shape)
+        zero_point = torch.tensor(2, dtype=torch.int64).reshape(parameter_shape)
+
+        class Dequantize(torch.nn.Module):
+            def forward(self, inp, s, zp):
+                if overload == "tensor2":
+                    return torch.ops.quantized_decomposed.dequantize_per_tensor.tensor2(
+                        inp, s, zp, torch.tensor(-128), torch.tensor(127), torch.int8
+                    )
+                return torch.ops.quantized_decomposed.dequantize_per_tensor.tensor(
+                    inp, s, zp, -128, 127, torch.int8
+                )
+
+        model = Dequantize().eval()
+        expected = model(x, scale, zero_point)
+        program = torch_onnx.export(
+            model,
+            (x, scale, zero_point),
+            opset_version=21,
+            optimize=False,
+            verbose=False,
+        )
+        try:
+            onnx.checker.check_model(program.model_proto, full_check=True)
+            dq_nodes = [
+                node
+                for node in program.model.graph
+                if node.op_type == "DequantizeLinear"
+            ]
+            self.assertEqual(len(dq_nodes), 1)
+            self.assertEqual(dq_nodes[0].inputs[1].shape, ir.Shape([]))
+            self.assertEqual(dq_nodes[0].inputs[2].shape, ir.Shape([]))
+            if parameter_shape == ():
+                self.assertFalse(
+                    any(node.op_type == "Reshape" for node in program.model.graph)
+                )
+            self.assertEqual(program(x, scale, zero_point)[0], expected)
+            self.assertEqual(program.call_reference(x, scale, zero_point)[0], expected)
+        finally:
+            program.release()
+
     @common_utils.parametrize(
         "dtype,quant_min,quant_max",
         [

@@ -646,3 +646,36 @@ def test_bce_logits_sub_epsilon_positive_tail_known_limitation(optimize, dtype):
         lambda a, t: F.binary_cross_entropy_with_logits(a, t, reduction="none")
     ).eval()
     _check(model, (x, target), optimize=optimize, rtol=1e-6, atol=0)
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+def test_im2col_and_col2im_support_unbatched_inputs(optimize):
+    x_3d = torch.arange(1, 2 * 4 * 5 + 1, dtype=torch.float32).reshape(2, 4, 5)
+    unfold = _Function(
+        lambda t: F.unfold(
+            t, kernel_size=(2, 3), dilation=(1, 1), padding=(1, 0), stride=(1, 2)
+        )
+    ).eval()
+    unfolded = unfold(x_3d)
+    _check(unfold, (x_3d,), optimize=optimize, rtol=0, atol=0)
+
+    fold = _Function(
+        lambda t: F.fold(
+            t,
+            output_size=(4, 5),
+            kernel_size=(2, 3),
+            dilation=(1, 1),
+            padding=(1, 0),
+            stride=(1, 2),
+        )
+    ).eval()
+    _check(fold, (unfolded,), optimize=optimize, rtol=0, atol=0)
+
+    # Batched inputs should not emit extra Unsqueeze/Squeeze wrappers.
+    x_4d = x_3d.unsqueeze(0)
+    batched_unfold = _check(unfold, (x_4d,), optimize=False, rtol=0, atol=0)
+    assert not any(node.op_type == "Squeeze" for node in batched_unfold.graph)
+    batched_fold = _check(fold, (unfold(x_4d),), optimize=False, rtol=0, atol=0)
+    assert not any(
+        node.op_type in {"Unsqueeze", "Squeeze"} for node in batched_fold.graph
+    )

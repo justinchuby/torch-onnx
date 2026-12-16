@@ -75,15 +75,9 @@ def aten_allclose(
     equal_nan: bool = False,
 ) -> ir.Value:
     """allclose(Tensor self, Tensor other, float rtol=1e-05, float atol=1e-08, bool equal_nan=False) -> bool"""
-
-    # FIXME: check equal_nan when self and other are all NaN
-    # |input - other| <= atol + rtol x |other|
-    dtype = common_ops.require_dtype(op, other)
-    atol_val = op.constant(atol, dtype=dtype)
-    rtol_val = op.constant(rtol, dtype=dtype)
-    left_part = op.Abs(op.Sub(self, other))
-    right_part = op.Add(atol_val, op.Mul(rtol_val, op.Abs(other)))
-    is_close = op.LessOrEqual(left_part, right_part)
+    is_close = core.aten_isclose(
+        op, self, other, rtol=rtol, atol=atol, equal_nan=equal_nan
+    )
     is_close_int = op.Cast(is_close, to=ir.DataType.INT8)
 
     # If min is 0, some elements are not close -> allclose is False

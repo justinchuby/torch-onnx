@@ -223,11 +223,16 @@ def quantized_decomposed_dequantize_per_tensor(
     out_dtype: int = -1,
 ) -> ir.Value:
     # TODO(justinchuby): Use dtype when we use opset 21
+    # Tensor overloads extract single elements, irrespective of parameter rank.
     if isinstance(zero_point, ir.Value):
+        if zero_point.shape is None or len(zero_point.shape) != 0:
+            zero_point = op.Reshape(zero_point, [])
         zero_point = op.Cast(zero_point, to=dtype)
     else:
         zero_point = common.constant(op, zero_point, dtype=dtype)
     if isinstance(scale, ir.Value):
+        if scale.shape is None or len(scale.shape) != 0:
+            scale = op.Reshape(scale, [])
         scale = op.Cast(scale, to=ir.DataType.FLOAT)
     dequantized = op.DequantizeLinear(
         input, scale, zero_point, output_types=[ir.TensorType(ir.DataType.FLOAT)]

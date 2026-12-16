@@ -592,16 +592,56 @@ def test_float_floor_divide_matches_pytorch_boundaries_and_specials(
         if op_name == "div_floor"
         else torch.floor_divide
     )
-    # ORT's Where kernel can lose zero signs; verify exact signed zeros with
-    # the ONNX reference evaluator and verify numerical values with ORT.
-    program = _export_and_compare(fn, (a, b), optimize=optimize, reference=True)
-    if dtype != torch.bfloat16:
-        try:
-            np.testing.assert_array_equal(program(a, b)[0].numpy(), fn(a, b).numpy())
-        finally:
-            program.release()
+    _export_and_compare(fn, (a, b), optimize=optimize)
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+@pytest.mark.parametrize("op_name", ["div_floor", "floor_divide"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_float_floor_divide_scalar_divisor_preserves_opmath_precision(
+    op_name, dtype, optimize
+):
+    x = torch.tensor([1.0, 5.0], dtype=dtype)
+    if op_name == "div_floor":
+        _export_and_compare(
+            lambda a: torch.div(a, -0.1, rounding_mode="floor"),
+            (x,),
+            optimize=optimize,
+        )
+        _export_and_compare(
+            lambda a, b: torch.div(a, b, rounding_mode="floor"),
+            (x, torch.tensor(-0.1, dtype=dtype)),
+            optimize=optimize,
+        )
     else:
-        program.release()
+        _export_and_compare(
+            lambda a: torch.floor_divide(a, -0.1),
+            (x,),
+            optimize=optimize,
+        )
+        _export_and_compare(
+            torch.floor_divide,
+            (x, torch.tensor(-0.1, dtype=dtype)),
+            optimize=optimize,
+        )
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+@pytest.mark.parametrize("op_name", ["div_floor", "floor_divide"])
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64]
+)
+def test_float_floor_divide_reciprocal_preserves_negative_zero(
+    op_name, dtype, optimize
+):
+    a = torch.tensor([-0.0, 0.0], dtype=dtype)
+    b = torch.tensor([1.0, -1.0], dtype=dtype)
+    fn = (
+        (lambda x, y: 1.0 / torch.div(x, y, rounding_mode="floor"))
+        if op_name == "div_floor"
+        else (lambda x, y: 1.0 / torch.floor_divide(x, y))
+    )
+    _export_and_compare(fn, (a, b), optimize=optimize)
 
 
 @pytest.mark.parametrize("optimize", [False, True])

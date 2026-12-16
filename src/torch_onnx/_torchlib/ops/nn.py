@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 import onnx_ir as ir
@@ -394,14 +395,22 @@ def _aten_scaled_dot_product_attention_float_mask_onnx(
     scale_sqrt = op.Sqrt(op.Abs(scale))
     query_scaled = op.Mul(query, op.Mul(scale_sqrt, op.Sign(scale)))
     key_transposed_scaled = op.Mul(key_transposed, scale_sqrt)
-    attn_weight = op.Softmax(
-        op.Add(
-            op.MatMul(query_scaled, key_transposed_scaled),
-            attn_mask,
-        ),
-        axis=-1,
+    logits = op.Add(
+        op.MatMul(query_scaled, key_transposed_scaled),
+        attn_mask,
     )
-    zero = op.constant(0.0, dtype=common.require_dtype(op, query))
-    attn_weight = op.Where(op.IsNaN(attn_weight), zero, attn_weight)
+    attn_weight = op.Softmax(logits, axis=-1)
+    query_dtype = common.require_dtype(op, query)
+    zero = op.constant(0.0, dtype=query_dtype)
+    neg_inf = op.constant(-math.inf, dtype=query_dtype)
+    all_neg_inf = op.Equal(
+        op.ReduceSum(
+            op.Cast(op.Not(op.Equal(logits, neg_inf)), to=ir.DataType.INT64),
+            op.constant([-1], dtype=ir.DataType.INT64),
+            keepdims=1,
+        ),
+        op.constant(0, dtype=ir.DataType.INT64),
+    )
+    attn_weight = op.Where(all_neg_inf, zero, attn_weight)
     attn_weight, _ = op.Dropout(attn_weight, dropout_p, True, outputs=2)
     return op.MatMul(attn_weight, value)

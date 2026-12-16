@@ -314,10 +314,13 @@ class TestNativeTorchlib(common_utils.TestCase):
         )
 
     def test_attention_float_mask_all_neginf_row_zeros_output(self):
-        q = np.array([[[[1.0, 0.0], [0.0, 1.0]]]], dtype=np.float32)
+        q = np.array([[[[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]]], dtype=np.float32)
         k = np.array([[[[2.0, 0.0], [0.0, 1.0]]]], dtype=np.float32)
         v = np.array([[[[1.0, 2.0], [3.0, 4.0]]]], dtype=np.float32)
-        mask = np.array([[[[-np.inf, -np.inf], [0.0, -np.inf]]]], dtype=np.float32)
+        mask = np.array(
+            [[[[-np.inf, -np.inf], [np.nan, 0.0], [0.0, -np.inf]]]],
+            dtype=np.float32,
+        )
 
         def attention(op, query, key, value, attn_mask):
             scale = nn._attention_scale(op, query)
@@ -332,7 +335,7 @@ class TestNativeTorchlib(common_utils.TestCase):
             torch.from_numpy(v),
             attn_mask=torch.from_numpy(mask),
         )
-        self.assertEqual(torch.from_numpy(result), expected)
+        torch.testing.assert_close(torch.from_numpy(result), expected, equal_nan=True)
 
     def test_narrow_negative_start(self):
         x = np.arange(12, dtype=np.float32).reshape(3, 4)

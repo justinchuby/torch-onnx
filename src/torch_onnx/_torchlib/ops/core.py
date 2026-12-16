@@ -864,18 +864,19 @@ def aten_div_mode(
     rounding_mode: str | None = None,
 ) -> ir.Value:
     """div.Tensor_mode(Tensor self, Tensor other, *, str? rounding_mode) -> Tensor"""
-    self, other = _promotion.promote(
-        op, self, other, kind="INT_TO_FLOAT" if rounding_mode is None else "DEFAULT"
-    )
-
     if rounding_mode not in {"trunc", "floor", None}:
         raise ValueError(
             f"Invalid rounding_mode={rounding_mode!r}. Use None, 'trunc', or 'floor'."
         )
 
+    if rounding_mode == "floor":
+        return aten_floor_divide(op, self, other)
+
+    self, other = _promotion.promote(
+        op, self, other, kind="INT_TO_FLOAT" if rounding_mode is None else "DEFAULT"
+    )
+
     if common_ops.require_dtype(op, self).is_integer():
-        if rounding_mode == "floor":
-            return aten_floor_divide(op, self, other)
         # ONNX integer Div truncates toward zero without losing int64 bits.
         if rounding_mode == "trunc":
             return op.Div(self, other)
@@ -892,8 +893,6 @@ def aten_div_mode(
         if self.dtype == ir.DataType.FLOAT16:
             quotient = op.Cast(quotient, to=ir.DataType.FLOAT16)
         return aten_trunc(op, quotient)
-    if rounding_mode == "floor":
-        return _floor_divide_float(op, self, other)
 
     return op.Div(self, other)
 
@@ -969,10 +968,12 @@ def _floor_divide_float(
     )
 
     basic_div = op.Div(self, other)
-    # Preserve the sign bit of zero from true division when the quotient is zero.
-    zero_signed = op.Mul(zero, basic_div)
-    floor_div = op.Where(op.Not(op.Equal(quotient, zero)), floor_div, zero_signed)
-    return op.Where(op.Not(op.Equal(other, zero)), floor_div, basic_div)
+    # When quotient == 0 and other != 0, either self == ±0 (so basic_div is ±0)
+    # or 0 < self / other < 1; Floor(basic_div) yields ±0 with basic_div's sign.
+    zero_signed = op.Floor(basic_div)
+    nonzero_or_nan = op.Or(op.Greater(op.Abs(quotient), zero), op.IsNaN(quotient))
+    floor_div = op.Where(nonzero_or_nan, floor_div, zero_signed)
+    return op.Where(op.Equal(other, zero), basic_div, floor_div)
 
 
 @onnx_impl(aten.floor_divide.default)
@@ -980,10 +981,16 @@ def aten_floor_divide(
     op: TranslationContext, self: ir.Value, other: ir.Value
 ) -> ir.Value:
     """floor_divide(Tensor self, Tensor other) -> Tensor"""
-    self, other = _promotion.promote(op, self, other)
+    computation, result_dtype = _promotion.dtypes(op, self, other)
+    if result_dtype.is_floating_point:
+        # Compute in PyTorch's opmath dtype (float32 for fp16/bf16) so scalar
+        # divisors are not prematurely rounded before fmod/floor division.
+        lhs = _promotion.cast(op, self, computation)
+        rhs = _promotion.cast(op, other, computation)
+        result = _floor_divide_float(op, lhs, rhs)
+        return _promotion.cast(op, result, result_dtype)
 
-    if common_ops.require_dtype(op, self).is_floating_point():
-        return _floor_divide_float(op, self, other)
+    self, other = _promotion.promote(op, self, other)
 
     if not common_ops.require_dtype(op, self).is_integer():
         raise ValueError(

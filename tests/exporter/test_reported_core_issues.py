@@ -602,6 +602,7 @@ def test_float_floor_divide_scalar_divisor_preserves_opmath_precision(
     op_name, dtype, optimize
 ):
     x = torch.tensor([1.0, 5.0], dtype=dtype)
+    y = torch.tensor([0.5, 1.0], dtype=dtype)
     if op_name == "div_floor":
         _export_and_compare(
             lambda a: torch.div(a, -0.1, rounding_mode="floor"),
@@ -613,6 +614,11 @@ def test_float_floor_divide_scalar_divisor_preserves_opmath_precision(
             (x, torch.tensor(-0.1, dtype=dtype)),
             optimize=optimize,
         )
+        _export_and_compare(
+            lambda b: torch.div(0.9999, b, rounding_mode="floor"),
+            (y,),
+            optimize=optimize,
+        )
     else:
         _export_and_compare(
             lambda a: torch.floor_divide(a, -0.1),
@@ -622,6 +628,11 @@ def test_float_floor_divide_scalar_divisor_preserves_opmath_precision(
         _export_and_compare(
             torch.floor_divide,
             (x, torch.tensor(-0.1, dtype=dtype)),
+            optimize=optimize,
+        )
+        _export_and_compare(
+            lambda b: torch.floor_divide(0.9999, b),
+            (y,),
             optimize=optimize,
         )
 

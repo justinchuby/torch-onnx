@@ -1617,22 +1617,18 @@ def _attention(op: TranslationContext, query, key, value, attn_mask, scale, drop
     )
     logits = op.MatMul(query_scaled, key_scaled)
     boolean_mask = attn_mask is not None and attn_mask.dtype == ir.DataType.BOOL
-    zero = op.constant(0.0, dtype=query.dtype)
+    query_dtype = common_ops.require_dtype(op, query)
+    zero = op.constant(0.0, dtype=query_dtype)
+    neg_inf = op.constant(-math.inf, dtype=query_dtype)
     if attn_mask is not None:
         mask = attn_mask
         if boolean_mask:
             # Turn the Boolean mask to float: attn_mask.masked_fill(not attn_mask, -float('inf')).
-            mask = op.Where(
-                mask,
-                zero,
-                op.constant(query.dtype.min, dtype=query.dtype),
-            )
+            mask = op.Where(mask, zero, neg_inf)
         logits = op.Add(logits, mask)
     attn_weight = op.Softmax(logits, axis=-1)
     # Zero only rows whose post-mask logits are all -inf (where Softmax produces
     # 0/0 = NaN), leaving genuine NaNs from inputs or masks intact.
-    query_dtype = common_ops.require_dtype(op, query)
-    neg_inf = op.constant(-math.inf, dtype=query_dtype)
     all_neg_inf = op.Equal(
         op.ReduceSum(
             op.Cast(op.Not(op.Equal(logits, neg_inf)), to=ir.DataType.INT64),
@@ -1642,8 +1638,6 @@ def _attention(op: TranslationContext, query, key, value, attn_mask, scale, drop
         op.constant(0, dtype=ir.DataType.INT64),
     )
     attn_weight = op.Where(all_neg_inf, zero, attn_weight)
-    if boolean_mask:
-        attn_weight = op.Where(attn_mask, attn_weight, zero)
     if dropout_p == 1.0:
         attn_weight = op.Expand(zero, op.Shape(attn_weight))
     elif dropout_p != 0:

@@ -476,6 +476,34 @@ def test_sdpa_float_mask_zeros_only_all_neginf_rows(opset, optimize):
 
 
 @pytest.mark.parametrize("optimize", [False, True])
+def test_sdpa_bool_mask_all_false_preserves_nan_query(optimize):
+    q = torch.tensor([[[[1.0, 0.0], [float("nan"), 1.0], [1.0, 1.0]]]])
+    k = torch.tensor([[[[2.0, 0.0], [0.0, 1.0]]]])
+    v = torch.tensor([[[[1.0, 2.0], [3.0, 4.0]]]])
+    mask = torch.tensor([[[[False, False], [False, False], [True, False]]]])
+    model = _Function(
+        lambda query, key, value, attn_mask: F.scaled_dot_product_attention(
+            query, key, value, attn_mask=attn_mask
+        )
+    ).eval()
+    expected = model(q, k, v, mask)
+    program = torch_onnx.export(
+        model,
+        (q, k, v, mask),
+        opset_version=18,
+        optimize=optimize,
+        verbose=False,
+    )
+    try:
+        torch.testing.assert_close(program(q, k, v, mask)[0], expected, equal_nan=True)
+        torch.testing.assert_close(
+            program.call_reference(q, k, v, mask)[0], expected, equal_nan=True
+        )
+    finally:
+        program.release()
+
+
+@pytest.mark.parametrize("optimize", [False, True])
 def test_attention_preserves_spec_supported_dynamic_mask_broadcast(optimize):
     generator = torch.Generator().manual_seed(17)
 

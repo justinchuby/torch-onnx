@@ -983,9 +983,11 @@ def aten_floor_divide(
     """floor_divide(Tensor self, Tensor other) -> Tensor"""
     computation, result_dtype = _promotion.dtypes(op, self, other)
     if result_dtype.is_floating_point:
-        # Compute in PyTorch's opmath dtype (float32 for fp16/bf16) so scalar
-        # divisors are not prematurely rounded before fmod/floor division.
-        lhs = _promotion.cast(op, self, computation)
+        # PyTorch rounds the numerator to the result dtype before opmath
+        # computation while preserving opmath precision for scalar divisors.
+        lhs = _promotion.cast(op, self, result_dtype)
+        if computation != result_dtype:
+            lhs = _promotion.cast(op, lhs, computation)
         rhs = _promotion.cast(op, other, computation)
         result = _floor_divide_float(op, lhs, rhs)
         return _promotion.cast(op, result, result_dtype)

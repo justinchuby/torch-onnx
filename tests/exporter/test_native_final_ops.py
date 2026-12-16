@@ -688,6 +688,65 @@ class TestNativeFinalOps(common_utils.TestCase):
         )
         self.assertEqual(actual, expected, atol=2e-6, rtol=2e-5)
 
+    @common_utils.parametrize("opset", [18, 20])
+    @common_utils.parametrize("dimensions", [[1, 0], [1, -2], [-1, -2]])
+    def test_fft_axis_zero_later_and_negative_dims(self, device, opset, dimensions):
+        x_real = torch.randn(4, 6, device=device)
+        x_c = torch.fft.rfft2(x_real, dim=(1, 0))
+        expected_c2r = torch.fft.irfft2(x_c, dim=(1, 0))
+        for runtime in (False, True):
+            actual_c2r = _evaluate(
+                lambda op, a: fft.aten__fft_c2r(op, a, dimensions, 2, 4),
+                [torch.view_as_real(x_c)],
+                expected_c2r,
+                runtime=runtime,
+                opset=opset,
+            )
+            self.assertEqual(actual_c2r, expected_c2r, atol=2e-5, rtol=2e-5)
+
+        expected_c2c = torch.view_as_real(torch.fft.fft2(x_c, dim=(1, 0)))
+        actual_c2c = _evaluate(
+            lambda op, a: fft.aten__fft_c2c(op, a, dimensions, 0, True),
+            [torch.view_as_real(x_c)],
+            expected_c2c,
+            runtime=True,
+            opset=opset,
+        )
+        self.assertEqual(actual_c2c, expected_c2c, atol=2e-5, rtol=2e-5)
+
+        expected_r2c = torch.view_as_real(torch.fft.rfft2(x_real, dim=(1, 0)))
+        actual_r2c = _evaluate(
+            lambda op, a: fft.aten__fft_r2c(op, a, dimensions, 0, True),
+            [x_real],
+            expected_r2c,
+            runtime=True,
+            opset=opset,
+        )
+        self.assertEqual(actual_r2c, expected_r2c, atol=2e-5, rtol=2e-5)
+
+        class Irfft2(torch.nn.Module):
+            def forward(self, z):
+                return torch.fft.irfft2(z, dim=tuple(dimensions))
+
+        model = Irfft2().eval()
+        program = torch_onnx.export(
+            model, (x_c,), opset_version=opset, optimize=False, verbose=False
+        )
+        try:
+            onnx.checker.check_model(program.model_proto, full_check=True)
+            dft_nodes = [node for node in program.model.graph if node.op_type == "DFT"]
+            self.assertEqual(len(dft_nodes), 2)
+            if opset < 20:
+                self.assertTrue(
+                    all(node.attributes["axis"].value >= 1 for node in dft_nodes)
+                )
+            self.assertEqual(program(x_c)[0], expected_c2r, atol=2e-5, rtol=2e-5)
+            self.assertEqual(
+                program.call_reference(x_c)[0], expected_c2r, atol=2e-5, rtol=2e-5
+            )
+        finally:
+            program.release()
+
     @common_utils.parametrize(
         "name",
         [
@@ -825,6 +884,36 @@ class TestNativeFinalOps(common_utils.TestCase):
         self.assertEqual(
             _evaluate(linalg.aten_linalg_det, [matrix], determinant), determinant
         )
+
+    @common_utils.parametrize("ord", [0, 1, 2, 3, -2, float("inf"), -float("inf")])
+    @common_utils.parametrize("keepdim", [False, True])
+    def test_linalg_vector_norm_dim_none_keepdim(self, device, ord, keepdim):
+        class VectorNorm(torch.nn.Module):
+            def forward(self, t):
+                return torch.linalg.vector_norm(t, ord=ord, dim=None, keepdim=keepdim)
+
+        model = VectorNorm().eval()
+        for x in (
+            torch.arange(1, 25, dtype=torch.float32, device=device).reshape(2, 3, 4),
+            torch.tensor(-3.5, dtype=torch.float32, device=device),
+        ):
+            expected = model(x)
+            program = torch_onnx.export(
+                model, (x,), opset_version=18, optimize=False, verbose=False
+            )
+            try:
+                onnx.checker.check_model(program.model_proto, full_check=True)
+                self.assertFalse(
+                    any(node.op_type == "Reshape" for node in program.model.graph)
+                )
+                ort_out = program(x)[0]
+                ref_out = program.call_reference(x)[0]
+                self.assertEqual(ort_out.shape, expected.shape)
+                self.assertEqual(ref_out.shape, expected.shape)
+                self.assertEqual(ort_out, expected, atol=1e-5, rtol=1e-5)
+                self.assertEqual(ref_out, expected, atol=1e-5, rtol=1e-5)
+            finally:
+                program.release()
 
     @common_utils.parametrize("correction", [0, 1])
     @common_utils.parametrize("dim", [None, [1]])

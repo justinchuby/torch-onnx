@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from torch_onnx._torchlib._torchlib_registry import onnx_impl
+from torch_onnx._torchlib.ops import common as common_ops
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -19,6 +20,19 @@ if TYPE_CHECKING:
 
 
 aten = torch.ops.aten
+
+
+def _normalize_fft_dims(
+    op: TranslationContext,
+    self: ir.Value,
+    dim: Sequence[int],
+    *,
+    is_complex: bool,
+) -> list[int]:
+    if all(d >= 0 for d in dim):
+        return list(dim)
+    rank = len(common_ops.require_shape(op, self)) - int(is_complex)
+    return [d + rank if d < 0 else d for d in dim]
 
 
 def _dft(op: TranslationContext, self, dft_length, axis, *, inverse, onesided):
@@ -75,6 +89,7 @@ def aten__fft_c2c(
 
     # ONNX DFT input assumes the last dimension is the complex dimension.
 
+    dim = _normalize_fft_dims(op, self, dim, is_complex=True)
     unsqueeze_first_dim = 0 in dim
     # 1. Add a new dimension for the end and batch dimension, if needed
     # 2. ONNX DFT input assumes the last dimension is the complex dimension.
@@ -117,8 +132,8 @@ def aten__fft_c2r(
     Complex to real inverse FFT. Assumes that input tensor is output of previous FFT operation.
     """
 
-    dimension = dim[0]
-    unsqueeze_first_dim = dimension == 0
+    dim = _normalize_fft_dims(op, self, dim, is_complex=True)
+    unsqueeze_first_dim = 0 in dim
     # 1. Add a new dimension for batch dimension, if needed
     # 2. ONNX DFT input assumes the last dimension is the complex dimension.
     #       If needed, add 1 to account for the batch dimension.
@@ -176,6 +191,7 @@ def aten__fft_r2c(
     # No need to fill the imaginary part because ONNX DFT accepts real inputs
     # https://onnx.ai/onnx/operators/onnx__DFT.html#inputs
 
+    dim = _normalize_fft_dims(op, self, dim, is_complex=False)
     unsqueeze_first_dim = 0 in dim
     # 1. Add a new dimension for the end and batch dimension, if needed
     # 2. ONNX DFT input assumes the last dimension is the complex dimension.

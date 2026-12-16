@@ -371,10 +371,7 @@ def aten_linalg_vector_norm(
         elem_dtype = ir.DataType(dtype)
     else:
         elem_dtype = common_ops.require_dtype(op, self)
-    if dim is None:
-        self = op.Reshape(self, op.constant([-1], dtype=ir.DataType.INT64))
-        keepdim = False
-    else:
+    if dim is not None:
         if not isinstance(dim, ir.Value):
             dim = op.constant(dim, dtype=ir.DataType.INT64)
         dim = op.Reshape(dim, op.constant([-1], dtype=ir.DataType.INT64))

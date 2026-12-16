@@ -520,6 +520,74 @@ class TestNativeTorchlib(common_utils.TestCase):
                 (np.round(x / scales[:, None]) + zeros[:, None]).astype(dtype.numpy()),
             )
 
+    @common_utils.parametrize("input_dtype", [torch.float16, torch.bfloat16])
+    @common_utils.parametrize("scale_dtype", [torch.float32, torch.float64])
+    @common_utils.parametrize("opset", [18, 21])
+    def test_quantize_per_channel_half_input_preserves_scale_precision(
+        self, input_dtype, scale_dtype, opset
+    ):
+        if input_dtype == torch.float16:
+            # 1e-8 underflows to 0.0 in float16 if scales are narrowed to input.dtype.
+            x = torch.tensor([[1e-6, -5e-7, 0.0], [1.0, -0.5, 0.25]], dtype=input_dtype)
+            scales = torch.tensor([1e-8, 0.05], dtype=scale_dtype)
+        else:
+            # 0.251 loses mantissa precision in bfloat16 if scales are narrowed.
+            x = torch.tensor(
+                [[10.0, 20.0, 30.0], [30.0, -30.0, 15.0]], dtype=input_dtype
+            )
+            scales = torch.tensor([0.251, 0.301], dtype=scale_dtype)
+        zeros = torch.tensor([0, 3], dtype=torch.int64)
+
+        class Model(torch.nn.Module):
+            def forward(self, inp, sc, zp):
+                return torch.ops.quantized_decomposed.quantize_per_channel.default(
+                    inp, sc, zp, 0, -128, 127, torch.int8
+                )
+
+        model = Model().eval()
+        expected = model(x, scales, zeros)
+        program = torch_onnx.export(
+            model, (x, scales, zeros), opset_version=opset, verbose=False
+        )
+        try:
+            onnx.checker.check_model(program.model_proto, full_check=True)
+            self.assertEqual(program(x, scales, zeros)[0], expected)
+            if opset >= 19:
+                self.assertEqual(program.call_reference(x, scales, zeros)[0], expected)
+        finally:
+            program.release()
+
+    def test_quantize_per_channel_float32_avoids_extra_input_or_scale_casts(self):
+        x = torch.tensor([[-1.0, 0.0, 1.0], [-4.0, 0.0, 4.0]], dtype=torch.float32)
+        scales = torch.tensor([0.5, 2.0], dtype=torch.float32)
+        zeros = torch.tensor([0, 1], dtype=torch.int64)
+
+        class Model(torch.nn.Module):
+            def forward(self, inp, sc, zp):
+                return torch.ops.quantized_decomposed.quantize_per_channel.default(
+                    inp, sc, zp, 0, -128, 127, torch.int8
+                )
+
+        model = Model().eval()
+        program = torch_onnx.export(
+            model,
+            (x, scales, zeros),
+            opset_version=21,
+            optimize=False,
+            verbose=False,
+        )
+        try:
+            onnx.checker.check_model(program.model_proto, full_check=True)
+            ql_nodes = [
+                node for node in program.model.graph if node.op_type == "QuantizeLinear"
+            ]
+            self.assertEqual(len(ql_nodes), 1)
+            self.assertIs(ql_nodes[0].inputs[0], program.model.graph.inputs[0])
+            self.assertIs(ql_nodes[0].inputs[1], program.model.graph.inputs[1])
+            self.assertEqual(program(x, scales, zeros)[0], model(x, scales, zeros))
+        finally:
+            program.release()
+
     def test_symbolic_raw_metadata_and_optional_inputs(self):
         graph = ir.Graph([], [], nodes=[], name="symbolic")
         builder = _ir_builder.GraphBuilder(graph)

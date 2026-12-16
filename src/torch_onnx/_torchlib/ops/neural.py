@@ -254,7 +254,7 @@ def aten_celu(op: TranslationContext, self: ir.Value, alpha: float = 1.0) -> ir.
 def aten_col2im(
     op: TranslationContext,
     self: ir.Value,
-    output_size: ir.Value,
+    output_size: ir.Value | Sequence[int | ir.Value],
     kernel_size: ir.Value,
     dilation: Sequence[int] = (1, 1),
     padding: Sequence[int] = (0, 0),
@@ -274,6 +274,11 @@ def aten_col2im(
         pads = list(padding) * 2
     else:  # assert len(padding) == 4, already [w, x, y, z]
         pads = padding
+
+    if isinstance(output_size, Sequence) and any(
+        isinstance(dim, ir.Value) for dim in output_size
+    ):
+        output_size = common_ops.merge_dims(op, output_size)
 
     unbatched = self.shape is not None and len(self.shape) == 2
     if unbatched:

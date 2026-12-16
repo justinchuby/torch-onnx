@@ -1617,26 +1617,27 @@ def _attention(op: TranslationContext, query, key, value, attn_mask, scale, drop
     )
     logits = op.MatMul(query_scaled, key_scaled)
     boolean_mask = attn_mask is not None and attn_mask.dtype == ir.DataType.BOOL
-    zero = op.constant(0.0, dtype=query.dtype)
+    query_dtype = common_ops.require_dtype(op, query)
+    zero = op.constant(0.0, dtype=query_dtype)
+    neg_inf = op.constant(-math.inf, dtype=query_dtype)
     if attn_mask is not None:
         mask = attn_mask
         if boolean_mask:
             # Turn the Boolean mask to float: attn_mask.masked_fill(not attn_mask, -float('inf')).
-            mask = op.Where(
-                mask,
-                zero,
-                op.constant(query.dtype.min, dtype=query.dtype),
-            )
+            mask = op.Where(mask, zero, neg_inf)
         logits = op.Add(logits, mask)
     attn_weight = op.Softmax(logits, axis=-1)
-    # When using scaled dot product attention with a boolean mask, the softmax operation might return NaN values
-    # due to the presence of -inf in an entire row (padding tokens), resulting in 0/0 (NaN) in the softmax output.
-    # This is because there's no safe/masked softmax imp in ONNX, so we need to handle NaN values explicitly to match
-    # the behavior of PyTorch with boolean masks.
-    # Reference: https://github.com/pytorch/pytorch/issues/103749
-    attn_weight = op.Where(op.IsNaN(attn_weight), zero, attn_weight)
-    if boolean_mask:
-        attn_weight = op.Where(attn_mask, attn_weight, zero)
+    # Zero only rows whose post-mask logits are all -inf (where Softmax produces
+    # 0/0 = NaN), leaving genuine NaNs from inputs or masks intact.
+    all_neg_inf = op.Equal(
+        op.ReduceSum(
+            op.Cast(op.Not(op.Equal(logits, neg_inf)), to=ir.DataType.INT64),
+            op.constant([-1], dtype=ir.DataType.INT64),
+            keepdims=1,
+        ),
+        op.constant(0, dtype=ir.DataType.INT64),
+    )
+    attn_weight = op.Where(all_neg_inf, zero, attn_weight)
     if dropout_p == 1.0:
         attn_weight = op.Expand(zero, op.Shape(attn_weight))
     elif dropout_p != 0:

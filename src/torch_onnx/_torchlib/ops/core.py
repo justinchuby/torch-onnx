@@ -864,18 +864,19 @@ def aten_div_mode(
     rounding_mode: str | None = None,
 ) -> ir.Value:
     """div.Tensor_mode(Tensor self, Tensor other, *, str? rounding_mode) -> Tensor"""
-    self, other = _promotion.promote(
-        op, self, other, kind="INT_TO_FLOAT" if rounding_mode is None else "DEFAULT"
-    )
-
     if rounding_mode not in {"trunc", "floor", None}:
         raise ValueError(
             f"Invalid rounding_mode={rounding_mode!r}. Use None, 'trunc', or 'floor'."
         )
 
+    if rounding_mode == "floor":
+        return aten_floor_divide(op, self, other)
+
+    self, other = _promotion.promote(
+        op, self, other, kind="INT_TO_FLOAT" if rounding_mode is None else "DEFAULT"
+    )
+
     if common_ops.require_dtype(op, self).is_integer():
-        if rounding_mode == "floor":
-            return aten_floor_divide(op, self, other)
         # ONNX integer Div truncates toward zero without losing int64 bits.
         if rounding_mode == "trunc":
             return op.Div(self, other)
@@ -892,8 +893,6 @@ def aten_div_mode(
         if self.dtype == ir.DataType.FLOAT16:
             quotient = op.Cast(quotient, to=ir.DataType.FLOAT16)
         return aten_trunc(op, quotient)
-    if rounding_mode == "floor":
-        return op.Floor(op.Div(self, other))
 
     return op.Div(self, other)
 
@@ -939,15 +938,61 @@ def python_math_floor(op: TranslationContext, self: ir.Value) -> ir.Value:
     return op.Cast(floor, to=ir.DataType.INT64)
 
 
+def _floor_divide_float(
+    op: TranslationContext, self: ir.Value, other: ir.Value
+) -> ir.Value:
+    # Match PyTorch's fmod-based floating-point floor division semantics
+    # (torch._refs._floor_divide_float) so boundary ratios and special values
+    # match ATen.
+    dtype = common_ops.require_dtype(op, self)
+    zero = op.constant(0.0, dtype=dtype)
+    one = op.constant(1.0, dtype=dtype)
+    half = op.constant(0.5, dtype=dtype)
+
+    mod = op.Mod(self, other, fmod=1)
+    quotient = op.Div(op.Sub(self, mod), other)
+
+    different_sign = op.Xor(op.Less(self, zero), op.Less(other, zero))
+    non_zero_mod = op.Not(op.Equal(mod, zero))
+    quotient = op.Where(
+        op.And(non_zero_mod, different_sign),
+        op.Sub(quotient, one),
+        quotient,
+    )
+
+    floor_div = op.Floor(quotient)
+    floor_div = op.Where(
+        op.Greater(op.Sub(quotient, floor_div), half),
+        op.Add(floor_div, one),
+        floor_div,
+    )
+
+    basic_div = op.Div(self, other)
+    # When quotient == 0 and other != 0, either self == ±0 (so basic_div is ±0)
+    # or 0 < self / other < 1; Floor(basic_div) yields ±0 with basic_div's sign.
+    zero_signed = op.Floor(basic_div)
+    nonzero_or_nan = op.Or(op.Greater(op.Abs(quotient), zero), op.IsNaN(quotient))
+    floor_div = op.Where(nonzero_or_nan, floor_div, zero_signed)
+    return op.Where(op.Equal(other, zero), basic_div, floor_div)
+
+
 @onnx_impl(aten.floor_divide.default)
 def aten_floor_divide(
     op: TranslationContext, self: ir.Value, other: ir.Value
 ) -> ir.Value:
     """floor_divide(Tensor self, Tensor other) -> Tensor"""
-    self, other = _promotion.promote(op, self, other)
+    computation, result_dtype = _promotion.dtypes(op, self, other)
+    if result_dtype.is_floating_point:
+        # PyTorch rounds the numerator to the result dtype before opmath
+        # computation while preserving opmath precision for scalar divisors.
+        lhs = _promotion.cast(op, self, result_dtype)
+        if computation != result_dtype:
+            lhs = _promotion.cast(op, lhs, computation)
+        rhs = _promotion.cast(op, other, computation)
+        result = _floor_divide_float(op, lhs, rhs)
+        return _promotion.cast(op, result, result_dtype)
 
-    if common_ops.require_dtype(op, self).is_floating_point():
-        return op.Floor(op.Div(self, other))
+    self, other = _promotion.promote(op, self, other)
 
     if not common_ops.require_dtype(op, self).is_integer():
         raise ValueError(
@@ -1557,13 +1602,14 @@ def _aten_remainder(
     if integer:
         return op.Mod(self, other)
 
-    # TODO(justinchuby): Improve fp16 precision by following the logic in
-    # https://github.com/pytorch/pytorch/blob/3a823e46170778cc32783f27596c77d0103084a9/aten/src/ATen/native/cpu/BinaryOpsKernel.cpp#L264-L277
-
-    # a - a.div(b, rounding_mode="floor") * b
-    rounded_quotient = op.Floor(op.Div(self, other))
-
-    return op.Sub(self, op.Mul(rounded_quotient, other))
+    # Match PyTorch's fmod-based floating-point remainder semantics:
+    # mod = fmod(a, b); if mod != 0 and ((b < 0) != (mod < 0)): mod += b
+    dtype = common_ops.require_dtype(op, self)
+    zero = op.constant(0.0, dtype=dtype)
+    mod = op.Mod(self, other, fmod=1)
+    different_sign = op.Xor(op.Less(other, zero), op.Less(mod, zero))
+    needs_adjust = op.And(op.Not(op.Equal(mod, zero)), different_sign)
+    return op.Where(needs_adjust, op.Add(mod, other), mod)
 
 
 @onnx_impl((aten.remainder.Tensor, prims.remainder.default))
@@ -2912,6 +2958,12 @@ def aten_narrow(
     start = op.Reshape(start, op.constant([-1], dtype=ir.DataType.INT64))
     length = op.Reshape(length, op.constant([-1], dtype=ir.DataType.INT64))
 
+    # Normalize negative start against the axis length before adding length so
+    # slices reaching the end of the axis (e.g. start=-2, length=2) do not wrap
+    # to end=0.
+    dim_size = op.Gather(op.Shape(self), dim)
+    zero = op.constant([0], dtype=ir.DataType.INT64)
+    start = op.Where(op.Less(start, zero), op.Add(start, dim_size), start)
     end = op.Add(start, length)
     return op.Slice(self, start, end, dim)
 

@@ -407,6 +407,103 @@ def test_rms_norm_default_epsilon_uses_input_dtype(optimize):
 
 
 @pytest.mark.parametrize("optimize", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_rms_norm_default_epsilon_uses_opmath_dtype(dtype, optimize):
+    x = torch.full((1, 1, 8), 1e-2, dtype=dtype)
+    model = _Function(lambda t: F.rms_norm(t, (8,))).eval()
+    program = torch_onnx.export(
+        model, (x,), opset_version=23, optimize=optimize, verbose=False
+    )
+    try:
+        rms_nodes = [
+            node for node in program.model.graph if node.op_type == "RMSNormalization"
+        ]
+        assert len(rms_nodes) == 1
+        assert rms_nodes[0].attributes["epsilon"].value == pytest.approx(
+            torch.finfo(torch.float32).eps
+        )
+        expected = model(x)
+        torch.testing.assert_close(
+            program.call_reference(x)[0],
+            expected,
+            rtol=1e-2 if dtype == torch.bfloat16 else 1e-3,
+            atol=1e-3,
+        )
+        if dtype == torch.float16:
+            torch.testing.assert_close(program(x)[0], expected, rtol=1e-3, atol=1e-4)
+    finally:
+        program.release()
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+@pytest.mark.parametrize("opset", [18, 23])
+def test_sdpa_float_mask_zeros_only_all_neginf_rows(opset, optimize):
+    q = torch.tensor([[[[1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [0.5, 0.5]]]])
+    k = torch.tensor([[[[2.0, 0.0], [0.0, 1.0]]]])
+    v = torch.tensor([[[[1.0, 2.0], [3.0, 4.0]]]])
+    mask = torch.tensor(
+        [
+            [
+                [
+                    [float("-inf"), float("-inf")],
+                    [float("nan"), 0.0],
+                    [float("nan"), float("-inf")],
+                    [0.0, float("-inf")],
+                ]
+            ]
+        ]
+    )
+    model = _Function(
+        lambda query, key, value, attn_mask: F.scaled_dot_product_attention(
+            query, key, value, attn_mask=attn_mask
+        )
+    ).eval()
+    expected = model(q, k, v, mask)
+    program = torch_onnx.export(
+        model,
+        (q, k, v, mask),
+        opset_version=opset,
+        optimize=optimize,
+        verbose=False,
+    )
+    try:
+        torch.testing.assert_close(program(q, k, v, mask)[0], expected, equal_nan=True)
+        torch.testing.assert_close(
+            program.call_reference(q, k, v, mask)[0], expected, equal_nan=True
+        )
+    finally:
+        program.release()
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+def test_sdpa_bool_mask_all_false_preserves_nan_query(optimize):
+    q = torch.tensor([[[[1.0, 0.0], [float("nan"), 1.0], [1.0, 1.0]]]])
+    k = torch.tensor([[[[2.0, 0.0], [0.0, 1.0]]]])
+    v = torch.tensor([[[[1.0, 2.0], [3.0, 4.0]]]])
+    mask = torch.tensor([[[[False, False], [False, False], [True, False]]]])
+    model = _Function(
+        lambda query, key, value, attn_mask: F.scaled_dot_product_attention(
+            query, key, value, attn_mask=attn_mask
+        )
+    ).eval()
+    expected = model(q, k, v, mask)
+    program = torch_onnx.export(
+        model,
+        (q, k, v, mask),
+        opset_version=18,
+        optimize=optimize,
+        verbose=False,
+    )
+    try:
+        torch.testing.assert_close(program(q, k, v, mask)[0], expected, equal_nan=True)
+        torch.testing.assert_close(
+            program.call_reference(q, k, v, mask)[0], expected, equal_nan=True
+        )
+    finally:
+        program.release()
+
+
+@pytest.mark.parametrize("optimize", [False, True])
 def test_attention_preserves_spec_supported_dynamic_mask_broadcast(optimize):
     generator = torch.Generator().manual_seed(17)
 

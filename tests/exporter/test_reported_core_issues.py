@@ -501,3 +501,147 @@ def test_signbit_after_trunc_observes_nan_and_zero_sign(dtype, optimize):
 def test_single_operand_bool_einsum_reduction_dtype(equation, shape, optimize):
     x = torch.arange(torch.tensor(shape).prod().item()).reshape(shape) % 3 != 0
     _export_and_compare(lambda a: torch.einsum(equation, a), (x,), optimize=optimize)
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+@pytest.mark.parametrize(
+    "dim,start,length",
+    [(0, -2, 2), (0, -1, 1), (-1, -2, 2), (-1, -1, 0)],
+)
+def test_narrow_negative_start_reaches_axis_end(dim, start, length, optimize):
+    class Narrow(torch.nn.Module):
+        def forward(self, x):
+            return torch.narrow(x, dim, start, length)
+
+    model = Narrow().eval()
+    example = torch.arange(15.0).reshape(5, 3)
+    axis = dim if dim >= 0 else dim + example.ndim
+    program = torch_onnx.export(
+        model,
+        (example,),
+        dynamic_shapes={"x": {axis: torch.export.Dim("n", min=3, max=10)}},
+        opset_version=18,
+        optimize=optimize,
+        verbose=False,
+    )
+    try:
+        onnx.checker.check_model(program.model_proto, full_check=True)
+        for size in (3, 5, 7):
+            shape = [5, 3]
+            shape[axis] = size
+            sample = torch.arange(float(shape[0] * shape[1])).reshape(shape)
+            torch.testing.assert_close(program(sample)[0], model(sample))
+    finally:
+        program.release()
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+@pytest.mark.parametrize("op_name", ["div_floor", "floor_divide"])
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64]
+)
+def test_float_floor_divide_matches_pytorch_boundaries_and_specials(
+    op_name, dtype, optimize
+):
+    a = torch.tensor(
+        [
+            1.0,
+            -1.0,
+            3.0,
+            -3.0,
+            0.3,
+            -0.3,
+            1.0,
+            -1.0,
+            1.0,
+            -1.0,
+            0.0,
+            -0.0,
+            float("inf"),
+            float("-inf"),
+            1.0,
+            -1.0,
+            0.0,
+        ],
+        dtype=dtype,
+    )
+    b = torch.tensor(
+        [
+            0.1,
+            0.1,
+            0.3,
+            0.3,
+            0.1,
+            0.1,
+            float("inf"),
+            float("inf"),
+            float("-inf"),
+            float("-inf"),
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+        ],
+        dtype=dtype,
+    )
+    fn = (
+        (lambda x, y: torch.div(x, y, rounding_mode="floor"))
+        if op_name == "div_floor"
+        else torch.floor_divide
+    )
+    # ORT's Where kernel can lose zero signs; verify exact signed zeros with
+    # the ONNX reference evaluator and verify numerical values with ORT.
+    program = _export_and_compare(fn, (a, b), optimize=optimize, reference=True)
+    if dtype != torch.bfloat16:
+        try:
+            np.testing.assert_array_equal(program(a, b)[0].numpy(), fn(a, b).numpy())
+        finally:
+            program.release()
+    else:
+        program.release()
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64]
+)
+def test_float_remainder_matches_pytorch_precision_and_infinities(dtype, optimize):
+    large = 1e4 if dtype == torch.float16 else 1e20
+    a = torch.tensor(
+        [
+            large,
+            -large,
+            1.0,
+            -1.0,
+            3.0,
+            -3.0,
+            1.0,
+            -1.0,
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+        ],
+        dtype=dtype,
+    )
+    b = torch.tensor(
+        [
+            3.0,
+            3.0,
+            0.1,
+            0.1,
+            0.3,
+            0.3,
+            float("inf"),
+            float("inf"),
+            float("inf"),
+            float("inf"),
+            float("-inf"),
+            float("-inf"),
+        ],
+        dtype=dtype,
+    )
+    _export_and_compare(torch.remainder, (a, b), optimize=optimize)

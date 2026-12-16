@@ -313,6 +313,50 @@ class TestNativeTorchlib(common_utils.TestCase):
             ),
         )
 
+    def test_attention_float_mask_all_neginf_row_zeros_output(self):
+        q = np.array([[[[1.0, 0.0], [0.0, 1.0]]]], dtype=np.float32)
+        k = np.array([[[[2.0, 0.0], [0.0, 1.0]]]], dtype=np.float32)
+        v = np.array([[[[1.0, 2.0], [3.0, 4.0]]]], dtype=np.float32)
+        mask = np.array([[[[-np.inf, -np.inf], [0.0, -np.inf]]]], dtype=np.float32)
+
+        def attention(op, query, key, value, attn_mask):
+            scale = nn._attention_scale(op, query)
+            return nn._aten_scaled_dot_product_attention_float_mask_onnx(
+                op, query, key, value, attn_mask, scale, 0.0
+            )
+
+        result = self.evaluate(attention, [q, k, v, mask], opset=23)[0]
+        expected = torch.nn.functional.scaled_dot_product_attention(
+            torch.from_numpy(q),
+            torch.from_numpy(k),
+            torch.from_numpy(v),
+            attn_mask=torch.from_numpy(mask),
+        )
+        self.assertEqual(torch.from_numpy(result), expected)
+
+    def test_narrow_negative_start(self):
+        x = np.arange(12, dtype=np.float32).reshape(3, 4)
+        for dim, start, length in [
+            (0, -2, 2),
+            (0, -1, 1),
+            (0, -3, 3),
+            (-1, -2, 2),
+            (-2, -1, 1),
+            (-1, -1, 0),
+        ]:
+            result = self.evaluate(
+                core.aten_narrow,
+                [
+                    x,
+                    np.array(dim, dtype=np.int64),
+                    np.array(start, dtype=np.int64),
+                    np.array(length, dtype=np.int64),
+                ],
+                opset=18,
+            )[0]
+            expected = torch.narrow(torch.from_numpy(x), dim, start, length)
+            self.assertEqual(torch.from_numpy(result), expected)
+
     @common_utils.parametrize(
         "dtype,quant_min,quant_max",
         [

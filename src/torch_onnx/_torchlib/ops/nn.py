@@ -92,9 +92,16 @@ def aten_rms_norm(
 ) -> ir.Value:
     """rms_norm(Tensor input, SymInt[] normalized_shape, Tensor? weight=None, float? eps=None) -> Tensor"""
 
-    # Default eps value if not provided
+    # Default eps value if not provided; PyTorch computes fp16/bf16 RMSNorm in
+    # float32 opmath precision and uses that dtype's machine epsilon.
     if eps is None:
-        eps = torch.finfo(_promotion.source_dtype(op, input)).eps
+        source_dtype = _promotion.source_dtype(op, input)
+        eps_dtype = (
+            torch.float32
+            if source_dtype in (torch.float16, torch.bfloat16)
+            else source_dtype
+        )
+        eps = torch.finfo(eps_dtype).eps
 
     # Calculate axis: the first normalization dimension
     # For normalized_shape with D dimensions, normalize over last D dimensions
@@ -394,5 +401,7 @@ def _aten_scaled_dot_product_attention_float_mask_onnx(
         ),
         axis=-1,
     )
+    zero = op.constant(0.0, dtype=common.require_dtype(op, query))
+    attn_weight = op.Where(op.IsNaN(attn_weight), zero, attn_weight)
     attn_weight, _ = op.Dropout(attn_weight, dropout_p, True, outputs=2)
     return op.MatMul(attn_weight, value)

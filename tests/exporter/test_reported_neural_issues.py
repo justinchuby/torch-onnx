@@ -407,6 +407,35 @@ def test_rms_norm_default_epsilon_uses_input_dtype(optimize):
 
 
 @pytest.mark.parametrize("optimize", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_rms_norm_default_epsilon_uses_opmath_dtype(dtype, optimize):
+    x = torch.full((1, 1, 8), 1e-2, dtype=dtype)
+    model = _Function(lambda t: F.rms_norm(t, (8,))).eval()
+    program = torch_onnx.export(
+        model, (x,), opset_version=23, optimize=optimize, verbose=False
+    )
+    try:
+        rms_nodes = [
+            node for node in program.model.graph if node.op_type == "RMSNormalization"
+        ]
+        assert len(rms_nodes) == 1
+        assert rms_nodes[0].attributes["epsilon"].value == pytest.approx(
+            torch.finfo(torch.float32).eps
+        )
+        expected = model(x)
+        torch.testing.assert_close(
+            program.call_reference(x)[0],
+            expected,
+            rtol=1e-2 if dtype == torch.bfloat16 else 1e-3,
+            atol=1e-3,
+        )
+        if dtype == torch.float16:
+            torch.testing.assert_close(program(x)[0], expected, rtol=1e-3, atol=1e-4)
+    finally:
+        program.release()
+
+
+@pytest.mark.parametrize("optimize", [False, True])
 def test_attention_preserves_spec_supported_dynamic_mask_broadcast(optimize):
     generator = torch.Generator().manual_seed(17)
 
